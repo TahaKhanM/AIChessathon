@@ -1,44 +1,45 @@
 # AI Chessathon
 
-**Miskeen · University of Warwick · [2nd in Final Qualification](assets/leaderboard.png)**
+My Warwick team, **Miskeen**, [finished second in Final Qualification](assets/leaderboard.png). We scored **10/13** with eight wins, four draws and one loss.
 
-We scored 10/13 with eight wins, four draws and one loss. Each side had two minutes plus half a second per move. The engine ran on one AMD EPYC core with 2 GB of RAM, no GPU or network, and a 50 MB limit for the entire submission.
+I built the engine to run on one AMD EPYC core with 2 GB of RAM, no GPU and no network. The entire submission had to fit in 50 MB. With two minutes per side and half a second added per move, I had to weigh the cost of evaluating a position against the extra moves I could search in that time.
 
-This repository contains the search engine, a classical evaluator and a later neural network experiment. The tournament weights and private training data are unavailable.
+The tournament weights and private training data are unavailable. I’ve included a classical evaluator so you can run the search immediately. The F512 network below came **after qualification**.
 
-## Search
+## Follow one move
 
-[Principal variation search](engine/search.py) tests the most promising move first. For most other moves it only needs to answer one question. Can this move beat the current best score? The engine searches one level deeper on each pass and keeps the last completed decision if time runs out.
+1. [`get_move`](agent.py) takes a FEN position and the remaining time in milliseconds. It uses `python-chess` to validate the position and keeps the legal moves for an independent check before returning.
+2. [`GameState.observe_fen`](engine/state.py) tries each legal reply to the previous move. If exactly one explains the new position, I can keep the known game history for repetition checks. Otherwise the engine treats the earlier history as unknown.
+3. [`Searcher.search`](engine/search.py) searches one level deeper on each pass. Its `_ab` routine tries the most promising move first, then tests whether another move can beat it. At the depth limit, `_qs` follows captures, promotions and replies to check before accepting a static score.
+4. [`Deadline.poll`](engine/clock.py) can interrupt a pass. The engine undoes the moves on that branch and returns the best move from the last completed depth. If the first pass never finishes, it still has a legal fallback.
 
-The expensive part often comes after the nominal depth limit. Quiescence search follows captures, promotions and replies to check until the position settles. At depth three, it accounted for **2,075 of the 2,136 extra nodes** needed to search Kiwipete compared with the opening position.
+## Run the baseline
 
-| Position | Nodes | Of which quiescence |
+From the checkout, use Python 3.12 and uv.
+
+```sh
+uv sync --locked --extra dev
+uv run python -c 'import chess, agent; print(agent.get_move(chess.STARTING_FEN, 1000))'
+make benchmark
+```
+
+The one-line example prints a move in UCI notation, such as `b1c3`. The [benchmark](tests/benchmark.py) repeats each depth-three search three times with a fresh 8 MiB transposition table. I got the same node counts on every run.
+
+| Position | Total nodes | Quiescence nodes |
 | --- | ---: | ---: |
 | Opening | 145 | 81 |
 | Kiwipete | 2,281 | 2,156 |
 | Endgame | 294 | 186 |
 
-The [benchmark](tests/benchmark.py) reproduced these counts in three runs per position with the classical Python evaluator and a fresh 8 MiB cache. It reports time per position and excludes initialisation. The [Numba backend](engine/kernels/driver.py) uses the same board representation with preallocated search buffers.
+Kiwipete took almost 16 times as many nodes as the opening at the same depth. Quiescence accounted for 2,075 of the 2,136 extra nodes. That’s why I compare timings for each position separately.
 
-## Neural evaluation
+## The later F512 experiment
 
-The [F512 evaluator](engine/evaluate.py) keeps a running sum of piece-square, threat and pawn-pair features for each player. A move usually changes only a few rows. If a king moves into a different coordinate frame, the evaluator rebuilds that side's sum.
+I used [`Stack.push` and `Stack.materialize`](engine/evaluate.py) to update the features affected by a move. Each side has 512 running totals for piece placement, threats and pawn pairs. The largest possible magnitude is `2,040 + 32×255 + 256×63 + 120×31 = 30,048`. I store each total in 16 bits and update it in 32 bits to catch overflow before narrowing. [Packing the weights](engine/model_io.py) reduces the numeric payload from 41.0 MB to 32.9 MB.
 
-The largest possible channel magnitude is `2,040 + 32×255 + 256×63 + 120×31 = 30,048`. The result fits in 16 bits. Updates use 32 bits so the range check sees any overflow before narrowing. [Packing the weights](engine/model_io.py) reduces the numeric payload from 41.0 MB to 32.9 MB.
+The [trainer](training/train.py) predicts `P(win) + ½P(draw)` for the player to move. A lower bound of 0.7 for one player becomes an upper bound of 0.3 for the other. [`assign_splits`](training/splits.py) keeps related positions together, even when different games reach the same board.
 
-The [trainer](training/train.py) predicts `P(win) + ½P(draw)` for the player to move. Switching sides turns a lower bound of 0.7 into an upper bound of 0.3. [Related positions](training/splits.py) stay together across train and validation splits, including transpositions between games.
-
-## Run locally
-
-Use Python 3.12 and uv. The default [agent](agent.py) needs no weights.
-
-```sh
-uv sync --locked --extra dev
-make benchmark
-make test
-```
-
-Run `make test-deep` for extended move counts and search interruption checks. To use a trained model, initialise [the neural adapter](engine/agent_rx.py) with `init("pilot.rxf1")` before the first move.
+To load a trained export, call [`engine.agent_rx.init("pilot.rxf1")`](engine/agent_rx.py) before starting the clock. That adapter uses Python search. [`CompiledSearcher`](engine/kernels/driver.py) runs the recursive search in Numba. Run `make test` for the default checks or `make test-deep` for extended move counts and interruption tests.
 
 ## Licence and credits
 

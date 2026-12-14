@@ -1,14 +1,7 @@
-"""Python-facing driver for the compiled search kernels.
+"""Run iterative deepening in Python and recurse in Numba.
 
-``CompiledSearcher`` mirrors ``engine.search.Searcher`` — same ``search()``
-control flow (aspiration, abort-safe root semantics, IterationScaler soft
-budgeting), but the recursive interior is the nopython kernel
-``engine.kernels.search_nb.n_search``.  The kernel and the oracle share the
-transposition cluster array, so ``hashfull``/``audit_entries`` keep working.
-
-Everything here is *outside* the recursive loop — Python is allowed at this
-level (the spec only forbids Python object allocation inside the recursive
-search).
+The compiled search shares the transposition table's underlying array,
+so Python can inspect entries after a search.
 """
 
 from __future__ import annotations
@@ -18,8 +11,8 @@ from collections.abc import Callable
 
 import numpy as np
 
-from engine.board import Board, move_to_uci
-from engine.clock import IterationScaler, TimeAllocator
+from engine.board import Board
+from engine.clock import IterationScaler
 from engine.movegen import generate_legal, in_check
 from engine.search import (
     DRAW,
@@ -28,6 +21,7 @@ from engine.search import (
     MATE,
     MATE_IN_MAX,
     SEARCH_PATH,
+    SearchDriver,
     SearchResult,
 )
 from engine.state import GameState, referee_terminal
@@ -37,7 +31,7 @@ from engine.kernels import layout as L
 from engine.kernels import search_nb as SN
 
 
-class CompiledSearcher:
+class CompiledSearcher(SearchDriver):
     """Drop-in compiled counterpart of ``engine.search.Searcher``.
 
     Set eval_kind=0 for the classical evaluator or 1 for an F512 model.
@@ -219,19 +213,14 @@ class CompiledSearcher:
                     if p_asp_blend:
                         beta = (alpha + beta) // 2
                     alpha = max(score - delta, -INF)
-                    delta += delta * p_asp_wpct // 100 + p_asp_wadd
                 elif score >= beta:
                     beta = min(score + delta, INF)
-                    delta += delta * p_asp_wpct // 100 + p_asp_wadd
                 else:
                     break
+                delta += delta * p_asp_wpct // 100 + p_asp_wadd
             now = self.now()
             if st[L.I_DL_STOP]:
-                # An aborted iteration never overwrites a completed PV:
-                # ``result`` keeps the last completed iteration's committed
-                # (move, score, depth, pv) — or the pre-search legal fallback
-                # when no iteration has completed. Same abort-safe commit
-                # rule as engine.search.Searcher.search.
+                # Preserve the last complete line or the initial fallback.
                 result.aborted = True
                 result.fallback_used = result.depth == 0
                 result.partial = True
@@ -298,61 +287,3 @@ class CompiledSearcher:
         if len(vals) < 2:
             return -1
         return vals[0] - vals[1]
-
-    def choose_move(
-        self,
-        state: GameState,
-        time_left_ms: int,
-        increment_ms: int = 500,
-        allocator: TimeAllocator | None = None,
-        root_answer=None,
-        max_depth: int = MAX_DEPTH,
-    ) -> str:
-        board = state.board
-        buf = [0] * 256
-        n = generate_legal(board, buf)
-        if n == 0:
-            return "0000"
-        fallback = buf[0]
-        if root_answer is not None:
-            try:
-                ans = root_answer(state)
-            except Exception:
-                ans = None
-            if ans is not None:
-                cand = self._resolve_answer(ans, buf, n)
-                if cand:
-                    return move_to_uci(cand)
-        allocator = allocator or TimeAllocator()
-        alloc = allocator.allocate(time_left_ms, increment_ms, board.absolute_ply())
-        res = self.search(
-            state,
-            soft_ns=alloc.soft_ns,
-            hard_ns=self.now() + alloc.hard_ns - allocator.unwind_margin_ns,
-            max_depth=max_depth,
-        )
-        move = res.move or fallback
-        # Legality recheck (spec 3.1) — mirror of the oracle.
-        buf2 = [0] * 256
-        n2 = generate_legal(board, buf2)
-        legal = False
-        for i in range(n2):
-            if buf2[i] == move:
-                legal = True
-                break
-        if not legal:
-            move = buf2[0] if n2 else fallback
-        return move_to_uci(move)
-
-    def _resolve_answer(self, ans, buf, n) -> int:
-        """Resolve a stored move int or UCI string to a legal move."""
-        if isinstance(ans, str):
-            for i in range(n):
-                if move_to_uci(buf[i]) == ans:
-                    return buf[i]
-            return 0
-        cand = int(ans)
-        for i in range(n):
-            if buf[i] == cand or (buf[i] & 0x7FFF) == (cand & 0x7FFF):
-                return buf[i]
-        return 0

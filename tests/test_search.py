@@ -686,6 +686,24 @@ def test_book_answer_used_when_legal() -> None:
     assert mv == "e2e4"
 
 
+def test_compact_book_answer_preserves_promotion_piece() -> None:
+    state = GameState.from_fen("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")
+    buf = [0] * MAX_MOVES
+    n = generate_legal(state.board, buf)
+    knight = next(m for m in buf[:n] if move_to_uci(m) == "a7a8n")
+    searcher = _searcher()
+    assert searcher.choose_move(state, 0, root_answer=lambda _: knight & 0x7FFF) == "a7a8n"
+    assert searcher.info.nodes == 0
+
+
+def test_malformed_book_answer_is_a_miss() -> None:
+    state = GameState.from_fen(START)
+    searcher = _searcher()
+    uci = searcher.choose_move(state, 1000, root_answer=lambda _: object(), max_depth=1)
+    assert chess.Move.from_uci(uci) in chess.Board().legal_moves
+    assert searcher.info.nodes > 0
+
+
 def test_book_miss_returns_to_search() -> None:
     s = _searcher()
     gs = GameState.from_fen(START)
