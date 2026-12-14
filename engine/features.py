@@ -611,11 +611,8 @@ def evaluate_position(model: dict, board: Board) -> int:
     return int(res["scalar"])
 
 
-# Schema manifest: the single source of truth other components pin to.
-
-
 def schema_manifest() -> dict:
-    """Canonical feature-schema description for data/training/export pinning."""
+    """Describe the runtime tables. The training schema lives in training/feature_spec.py."""
     import hashlib
 
     return {

@@ -35,7 +35,7 @@ from engine.board import (
     _CASTLE_ROOK,
     decode_move,
 )
-from engine.model_io import validate_model
+from engine.model_io import weight_arrays
 from engine.movegen import (
     BETWEEN,
     BISHOP_NEG,
@@ -796,21 +796,10 @@ class EvalWeights:
 
     @classmethod
     def from_model(cls, model: dict) -> EvalWeights:
-        """Transpose each RXF1 head, including the square second layer."""
-        validate_model(model)
+        """Build evaluator weights from RXF1 sections and score metadata."""
         w = cls()
-        w.psq_w = np.ascontiguousarray(model["psq"], dtype=np.int16)
-        w.thr_w = np.ascontiguousarray(model["thr"], dtype=np.int8)
-        w.pp_w = np.ascontiguousarray(model["pp"], dtype=np.int8)
-        w.bias = np.ascontiguousarray(model["bias"], dtype=np.int16)
-        w.w1 = np.ascontiguousarray(model["head_w1"].transpose(0, 2, 1), dtype=np.int8)
-        w.b1 = np.ascontiguousarray(model["head_b1"], dtype=np.int32)
-        w.w2 = np.ascontiguousarray(model["head_w2"].transpose(0, 2, 1), dtype=np.int8)
-        w.b2 = np.ascontiguousarray(model["head_b2"], dtype=np.int32)
-        w.w3 = np.ascontiguousarray(model["head_w3"].transpose(0, 2, 1), dtype=np.int8)
-        w.b3 = np.ascontiguousarray(model["head_b3"], dtype=np.int32)
-        w.psqt_w = np.ascontiguousarray(model["psqt_w"], dtype=np.int16)
-        w.psqt_b = np.ascontiguousarray(model["psqt_b"], dtype=np.int32)
+        for field, array in weight_arrays(model).items():
+            setattr(w, field, array)
         meta = model.get("_meta", {})
         w.scale_num = np.int64(meta.get("scale_num", w.scale_num))
         w.scale_shift = int(meta.get("scale_shift", w.scale_shift))
