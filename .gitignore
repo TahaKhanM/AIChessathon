@@ -34,3 +34,4 @@ bench/results/
 *.onnx
 *.npy
 *.npz
+*.rxf1

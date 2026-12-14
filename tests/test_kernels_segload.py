@@ -1,28 +1,9 @@
-"""Regression gate for the ``n_search`` cache-load SIGSEGV (numba#6061 class).
+"""Compile recursive search in one process and load its cache in another.
 
-``engine.kernels.search_nb.n_search`` is self-recursive and is compiled with
-``cache=True``.  When its recursive call sites produced *different* argument
-type specialisations (literal ``0``/``1``/``1 - cut_node`` for
-``is_pv``/``cut_node``), each specialisation's machine code referenced a
-sibling specialisation's entry point through ``.numba.unresolved$`` symbols
-that do not survive a cache round-trip.  On load those references resolve to
-NULL and the very first ``n_search`` call in a fresh process segfaults
-(``call_cfunc`` -> ``call NULL``) — reproduced 3/3 on macOS arm64 and on EPYC
-Linux x86_64, for ``eval_kind`` 0 and 1.
-
-This is the deployed-failure shape: a shipped package carries its numba cache
-inside ``__pycache__``, so *every* game process would die at the first search
-call.  A crash is an immediate loss under the competition contract.
-
-Gate (two clean child processes, shared fresh ``NUMBA_CACHE_DIR``):
-
-1. child A compiles ``n_search`` and runs real searches — must exit 0;
-2. child B points at the same cache (load path) and runs searches for both
-   ``eval_kind`` values plus node-limit aborts — must exit 0.
-
-On the pre-fix tree child B exits with SIGSEGV (returncode -11) every time.
-The test also asserts ``n_search`` has exactly one compiled specialisation —
-the mechanism-level invariant that keeps the recursion intra-module.
+Recursive calls with mixed literal and int64 arguments used to create
+multiple specializations. A fresh process could not resolve their mutual
+references and crashed on its first search. Exercise both evaluators,
+deadline and node-limit cancellation, and check the signature count.
 """
 
 from __future__ import annotations
@@ -46,6 +27,7 @@ _CHILD_SRC = textwrap.dedent(
     from engine.evaluate import EvalWeights
     from engine.kernels import search_nb as SN
     from engine.kernels.driver import CompiledSearcher
+    from engine.search import MATE
     from engine.state import GameState
     from engine.tt import TranspositionTable
 
@@ -71,6 +53,12 @@ _CHILD_SRC = textwrap.dedent(
         out["searches"].append(
             {{"kind": kind, "abort": True, "aborted": bool(r.aborted),
               "move": int(r.move), "nodes": int(r.nodes)}})
+        # A spent budget must never become the kernel's unlimited sentinel.
+        r = s.search(GameState.from_fen(START), hard_ns=1, max_depth=2)
+        assert r.aborted and r.fallback_used and r.move and r.depth == r.nodes == s.nodes == 0
+        mated = "K7/1q6/2k5/8/8/8/8/8 w - - 1 301"
+        r = s.search(GameState.from_fen(mated), max_depth=1)
+        assert not r.aborted and not r.move and r.score == -MATE and r.nodes == 0
     out["nsig"] = len(SN.n_search.signatures)
     print("CHILD-RESULT " + json.dumps(out), flush=True)
     """
@@ -124,7 +112,9 @@ def test_cache_load_search_does_not_segfault(warm_cache: Path) -> None:
     payload = _child_payload(proc)
     kinds = {s.get("kind") for s in payload["searches"]}
     assert kinds == {0, 1}, "must exercise eval_kind 0 and 1 from cache"
-    assert all(s["move"] for s in payload["searches"]), "a cache-loaded search returned no move"
+    for sample in payload["searches"]:
+        assert sample["move"] and sample["nodes"] > 0
+        assert sample["aborted"] == sample.get("abort", False)
 
 
 def test_n_search_single_specialization(warm_cache: Path) -> None:

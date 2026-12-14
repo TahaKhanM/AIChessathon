@@ -17,7 +17,7 @@ import time
 import chess
 import pytest
 
-from engine.board import MAX_MOVES, move_to_uci
+from engine.board import MAX_MOVES, move_to_uci, snapshot
 from engine.movegen import generate_legal
 from engine.search import DRAW, INF, MATE, Searcher
 from engine.state import PLY_CAP, GameState, referee_terminal
@@ -165,7 +165,7 @@ def test_regression_abort_returns_committed_move_known_case() -> None:
 
 
 def test_regression_fifty_move_root_with_mate_available_is_draw() -> None:
-    """Fifty-move root adjudicated before the mate lands: R6/R7's case.
+    """The fifty-move draw takes precedence over a possible future mate.
 
     The referee returns draw(fifty_moves); the broken driver searched and
     answered a1a8 with score MATE-1 = 29999."""
@@ -516,7 +516,7 @@ def _root_search_compare(cb: chess.Board, gs: GameState, s: Searcher, bad: list)
             and (res.move == 0 or any(buf[i] == res.move for i in range(n)))
         )
     else:
-        ok = res.move == 0  # mated root: nothing legal exists
+        ok = res.move == 0 and res.score == -MATE and not res.aborted
     if not ok:
         bad.append((cb.fen(), want, res.score, res.depth, res.uci))
 
@@ -684,3 +684,32 @@ def test_root_terminal_agreement_gate(target: int) -> None:
         "nonterminal",
     ):
         assert reasons.get(k, 0) > 0, f"no coverage for {k}: {reasons}"
+
+
+def test_exception_in_leaf_restores_observed_position_and_callbacks():
+    state = GameState.from_fen(START)
+    state.apply_own_uci("e2e4")
+    before = snapshot(state.board)
+    path = []
+
+    def evaluate(board):
+        if len(path) >= 2:
+            raise ArithmeticError("leaf evaluation failed")
+        return 0
+
+    searcher = _searcher(eval_fn=evaluate)
+    searcher.on_make.append(lambda ply, move: path.append((ply, move)))
+    searcher.on_unmake.append(lambda ply, move: path.pop())
+    with pytest.raises(ArithmeticError, match="leaf evaluation"):
+        searcher.search(state, max_depth=3)
+    assert not path
+    assert snapshot(state.board) == before
+    assert state.board._un == 1
+
+
+def test_expired_clock_reports_fallback():
+    searcher = _searcher(now=lambda: 10)
+    result = searcher.search(GameState.from_fen(START), hard_ns=10, max_depth=2)
+    assert result.aborted and result.fallback_used
+    assert result.depth == 0 and not result.pv
+    assert chess.Move.from_uci(result.uci) in chess.Board().legal_moves

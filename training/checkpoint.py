@@ -1,4 +1,4 @@
-"""Transactional checkpoints (spec 10.1).
+"""Transactional checkpoints.
 
 Layout::
 

@@ -1,4 +1,4 @@
-"""Label-preserving augmentation (spec section 9).
+"""Label-preserving augmentation.
 
 Implemented transforms:
 

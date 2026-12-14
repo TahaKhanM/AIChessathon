@@ -5,7 +5,7 @@ evaluates with the deployed integer arithmetic: accumulator rows summed in
 int32 (the stored accumulator is int16; intermediates widen so no silent
 wrap is possible — the proven 30,048 bound is asserted by ``evaluate``),
 widened int32 paired products, int64 rescale.  This is the reference
-runtime the parity gate exercises; the engine hot path (W05) must agree
+runtime the parity gate exercises; the engine hot path must agree
 with it on golden vectors.
 """
 
@@ -17,31 +17,6 @@ from numba import njit
 from training.export import read_export
 from training.feature_spec import SPEC
 from training.features import Encoded
-
-
-@njit(cache=True)
-def _unpack_packed(buf: np.ndarray, count: int, bits: int) -> np.ndarray:
-    out = np.empty(count, dtype=np.int64)
-    buffer = np.uint64(0)
-    available = 0
-    offset = 0
-    mask = np.uint64((1 << bits) - 1)
-    sign = np.uint64(1 << (bits - 1))
-    for i in range(count):
-        while available < bits:
-            buffer |= np.uint64(buf[offset]) << np.uint64(available)
-            available += 8
-            offset += 1
-        value = buffer & mask
-        buffer >>= np.uint64(bits)
-        available -= bits
-        v = np.int64(value)
-        if value & sign:
-            v -= np.int64(1) << np.int64(bits)
-        out[i] = v
-    if buffer != 0:
-        raise ValueError("nonzero terminal padding")
-    return out
 
 
 @njit(cache=True)

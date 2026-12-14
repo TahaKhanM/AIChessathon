@@ -1,4 +1,4 @@
-"""W01 state: three identities, observed history, referee terminal order."""
+"""state: three identities, observed history, referee terminal order."""
 
 from __future__ import annotations
 

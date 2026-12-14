@@ -1,4 +1,4 @@
-"""W02 signed 9/7/6-bit codec vs the spec oracle, container validation and
+"""signed 9/7/6-bit codec vs the spec oracle, container validation and
 byte accounting. Gate 2: bit-for-bit round-trips against
 spec/RX_FINAL_PLAN/signed_packing_reference.py, exhaustive for 6 and 7
 bits, >=10,000,000 random values for 9 bits. Gate 3: byte accounting equals
@@ -285,3 +285,25 @@ def test_model_hash_actually_verified() -> None:
     bad2[M.HEADER_BYTES - 32 :] = hashlib.sha256(b"forgery").digest()
     with pytest.raises(M.ModelFormatError):
         M.read_model(bytes(bad2))
+
+
+def test_pack_chunks_and_unsigned_overflow(monkeypatch):
+    monkeypatch.setattr(M, "DECODE_CHUNK_FIELDS", 8)
+    for bits in (6, 7, 9, 16):
+        values = np.arange(-10, 11, dtype=np.int32)
+        blob = M.pack_signed(values, bits)
+        assert blob == _oracle_pack(values, bits)
+        np.testing.assert_array_equal(M.unpack_signed(blob, len(values), bits), values)
+    with pytest.raises(ValueError):
+        M.pack_signed(np.array([2**64 - 1], dtype=np.uint64), 9)
+
+
+def test_model_rejects_out_of_range_before_narrowing():
+    model = _zeroed_model()
+    model["bias"] = np.full(F.CHANNELS, 0.5)
+    with pytest.raises(M.ModelFormatError, match="integer"):
+        M.write_model(model)
+    model = _zeroed_model()
+    model["head_b1"] = np.full((8, 16), 2**31, dtype=np.int64)
+    with pytest.raises(M.ModelFormatError, match="head_b1"):
+        M.write_model(model, packed=False)

@@ -1,4 +1,4 @@
-"""W01 board: FEN, make/unmake, Zobrist, promotions, EP occupancy."""
+"""board: FEN, make/unmake, Zobrist, promotions, EP occupancy."""
 
 from __future__ import annotations
 

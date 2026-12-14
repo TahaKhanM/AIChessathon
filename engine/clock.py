@@ -1,14 +1,7 @@
-"""Monotonic hard deadline and tuned soft allocation.
+"""Monotonic deadlines and iteration budgets for the reference search.
 
-Wall-clock hard stop checked inside compiled search, measured unwind margin,
-soft allocator informed by reserve, iteration costs, best-move stability,
-score trend and contender separation. See spec section 3.4.
-
-The hard clock is monotonic wall time, never a node counter. The pure-Python
-search polls :meth:`Deadline.poll`; when the hot loop is lifted into Numba the
-same polling sequence calls the ``objmode`` bridge :func:`make_objmode_clock`
-instead, so compiled code checks the same monotonic wall time without leaving
-nopython mode per node.
+The Python driver passes an absolute deadline. The compiled driver passes
+a duration so the native clock and Python clock can use different epochs.
 """
 
 from __future__ import annotations
@@ -22,11 +15,8 @@ from collections.abc import Callable
 # tails.
 DEFAULT_CHECK_MASK = 2047
 
-# Reserve components (milliseconds). The hard deadline is
-# ``time_left - reserve - unwind_margin`` so a flag fall is not possible even
-# when every estimate is optimistic.
 DEFAULT_RESERVE_MS = 80.0
-DEFAULT_UNWIND_MARGIN_NS = 8_000_000  # 8 ms: unwind + legality + protocol tail
+DEFAULT_UNWIND_MARGIN_NS = 8_000_000  # 8 ms for unwind, validation and return
 
 # Game-length model for the 120 s + 0.5 s control: measured arena games run
 # ~173 plies, so a side moves ~86 times over a whole game (~2 s per move of
@@ -143,7 +133,7 @@ class TimeAllocator:
     The allocation is deliberately two-tiered: ``soft_ns`` is the "stop starting
     new iterations" budget, ``hard_ns`` the unclimbable wall. Between the two,
     the iterative-deepening driver in ``engine.search`` applies the dynamic
-    signals from spec 3.4 — best-move stability, score trend, contender
+    signals from the last iteration — best-move stability, score trend, contender
     separation and best-move node fraction — as multiplicative scales on the
     soft budget. The hard budget already contains the reserve and the unwind
     margin, so nothing downstream has to re-derive safety.
@@ -227,7 +217,7 @@ class TimeAllocator:
 
 
 class IterationScaler:
-    """Dynamic per-iteration soft-budget scaling (driver side of spec 3.4).
+    """Dynamic per-iteration soft-budget scaling.
 
     Multipliers are fixed-point percentages so the same policy can be tuned and
     shipped verbatim. Inputs come from the *completed* iteration only — an
@@ -314,15 +304,9 @@ _objmode_clock = None
 
 
 def make_objmode_clock() -> Callable[[], int]:
-    """The validated bridge used inside compiled search.
+    """Reference bridge for comparing Numba objmode and Python timestamps.
 
-    Numba ``njit`` code cannot call ``time.monotonic_ns``; the ``objmode``
-    escape produces a nopython-callable ``clock_ns()`` with identical
-    semantics. The bridge is compiled lazily so importing ``engine.clock`` in
-    tools/tests that never JIT does not pay the numba import. When the hot
-    loop is compiled, ``Deadline.poll`` inside the kernel calls this function
-    on the same ``check_mask`` cadence — the deadline arithmetic is unchanged,
-    only the time source is routed through ``objmode``.
+    The search kernel uses the native clock in engine.kernels.nclock.
     """
     global _objmode_clock
     if _objmode_clock is None:

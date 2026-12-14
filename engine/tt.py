@@ -1,11 +1,5 @@
 """Packed move/static/score transposition table with context rules.
 
-Default 128 MiB, packed clustered entries, measured replacement policy;
-sweep 64/128/256/512 with real long-game reuse. Rule50/history qualification
-per spec sections 3.3; strict audit mode versus declared-heuristic reuse.
-
-Three distinct identities are maintained (spec 3.3):
-
 1. **Geometric identity** — the Zobrist key (pieces, turn, castling, relevant
    EP). It selects the cluster and matches the 32-bit tag.
 2. **Value context** — halfmove counter, remaining absolute horizon, model and
@@ -16,8 +10,7 @@ Three distinct identities are maintained (spec 3.3):
    different repetition context may carry draw-flavoured scores, so score
    cutoffs require the band to match; move hints never consult it.
 
-Declared production heuristics (per spec 3.3, "coarse counter bands or less
-strict reuse as *declared heuristics*"):
+Heuristics for accepting a cached score
 
 - ``RULE50_CUTOFF_MAX``: when the *current* halfmove clock is at or above this
   value, no stored score produces a cutoff — the subtree that produced it may
@@ -55,8 +48,7 @@ import numpy as np
 
 MATE = 30000
 INF = 32000
-# Mate-in-N scores occupy [MATE_IN_MAX, MATE); MATE_IN_MAX must stay below
-# any real eval bound and above the ply at which mate is delivered.
+# Mate-in-N scores occupy [MATE_IN_MAX, MATE); static evaluations stay below it.
 MATE_IN_MAX = MATE - 2048
 
 BOUND_EMPTY, BOUND_UPPER, BOUND_LOWER, BOUND_EXACT = 0, 1, 2, 3

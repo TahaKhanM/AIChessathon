@@ -1,23 +1,8 @@
 """Versioned, hash-checked model export loading.
 
-Validate header and hashes at import, decode packed 9/7/6-bit fields once
-into runtime int16/int8 arrays, warm every reachable specialization. See
-docs/architecture.md sections 3.4 and 4.3.
-
-The codec is the signed fixed-width contract of
-``spec/RX_FINAL_PLAN/signed_packing_reference.py``: little-endian within
-the byte stream (first field's least-significant bit is byte 0 bit 0),
-two's-complement signed fields, zero terminal padding. ``pack_signed`` /
-``unpack_signed`` are the vectorized production path; ``pack_signed_slow`` /
-``unpack_signed_slow`` are the scalar fallback sharing the oracle's exact
-semantics. tests/test_packing.py round-trips all three bit-for-bit against
-the oracle.
-
-All packed decoding is chunked: ``unpack_signed`` and ``read_model`` never
-materialise more than ``DECODE_CHUNK_FIELDS`` fields of intermediates at
-once, so a 30M-field section cannot produce the ~3.9 GB transient that
-exceeds the platform's 2 GB RSS cap (measured on EPYC-Milan; see
-``docs/architecture.md``). Decoding bounds are explicit below.
+Pack and decode signed integer fields in byte-aligned chunks. The
+30,621,696-element threat table would otherwise need several gigabytes
+of temporary bit planes. The last chunk alone can have padding bits.
 
 File layout (all integers little-endian)::
 
@@ -105,16 +90,17 @@ def pack_signed(values: Any, bits: int) -> bytes:
     v = np.asarray(values)
     if v.dtype == np.bool_ or not np.issubdtype(v.dtype, np.integer):
         raise TypeError("values must be integers")
-    v = v.astype(np.int64).ravel()
-    n = v.size
-    if n == 0:
-        return b""
+    v = v.ravel()
     lo, hi = _field_range(bits)
-    if v.min() < lo or v.max() > hi:
+    if v.size and (int(v.min()) < lo or int(v.max()) > hi):
         raise ValueError(f"value outside the signed {bits}-bit range")
-    u = (v & ((1 << bits) - 1)).astype(np.uint64)
-    planes = ((u[:, None] >> np.arange(bits, dtype=np.uint64)) & np.uint64(1)).astype(np.uint8)
-    return np.packbits(planes.ravel(), bitorder="little").tobytes()
+    shifts = np.arange(bits, dtype=np.uint16)
+    out = bytearray()
+    for start in range(0, v.size, DECODE_CHUNK_FIELDS):
+        chunk = v[start : start + DECODE_CHUNK_FIELDS].astype(np.uint16)
+        planes = (chunk[:, None] >> shifts) & 1
+        out.extend(np.packbits(planes, bitorder="little").tobytes())
+    return bytes(out)
 
 
 def _unpack_chunk(data: bytes, count: int, bits: int) -> np.ndarray:
@@ -302,17 +288,18 @@ def write_model(model: dict, *, packed: bool = True, meta: dict | None = None) -
         arr = np.asarray(model[name])
         if arr.shape != shape:
             raise ModelFormatError(f"section {name}: shape {arr.shape} != {shape}")
-        if limit is not None:
-            peak = int(np.abs(arr.astype(np.int64)).max()) if arr.size else 0
-            if peak > limit:
-                raise ModelFormatError(f"section {name}: |{peak}| exceeds bound {limit}")
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise ModelFormatError(f"section {name}: expected integer coefficients")
+        dtype = np.iinfo(_KIND_FALLBACK.get(kind, _KIND_RAW.get(kind)))
+        lo, hi = (dtype.min, dtype.max) if limit is None else (-limit, limit)
+        if int(arr.min()) < lo or int(arr.max()) > hi:
+            raise ModelFormatError(f"section {name}: coefficient outside [{lo}, {hi}]")
         payload += _encode_section(arr, kind, packed)
-    # FR4: ``meta or ...`` would silently drop an explicitly empty dict
-    # (falsy) back to ``model["_meta"]``.  Explicit {} must write {} —
-    # the loader-side leaf defaults are the deployed constants anyway.
-    meta_json = json.dumps(
-        model.get("_meta", {}) if meta is None else meta, sort_keys=True
-    ).encode()
+    if meta is None:
+        meta = model.get("_meta", {})
+    if not isinstance(meta, dict):
+        raise ModelFormatError("metadata must be a JSON object")
+    meta_json = json.dumps(meta, sort_keys=True, allow_nan=False).encode()
     flags = FLAG_PACKED if packed else 0
     digest = hashlib.sha256(meta_json + payload).digest()
     header = _HEADER.pack(
@@ -371,9 +358,16 @@ def read_model(blob: bytes, *, require_canonical: bool = True) -> Model:
     payload = blob[HEADER_BYTES + meta_len :]
     if hashlib.sha256(meta_bytes + payload).digest() != digest:
         raise ModelFormatError("payload hash mismatch")
-    meta = json.loads(meta_bytes or b"{}")
+    try:
+        meta = json.loads(meta_bytes or b"{}")
+    except (ValueError, UnicodeError) as exc:
+        raise ModelFormatError("invalid model metadata") from exc
+    if not isinstance(meta, dict):
+        raise ModelFormatError("metadata must be a JSON object")
 
     packed = bool(flags & FLAG_PACKED)
+    if payload_len != payload_accounting(packed=packed)["numeric_payload_bytes"]:
+        raise ModelFormatError("payload length does not match model dimensions")
     model = Model()
     view = memoryview(payload)
     offset = 0

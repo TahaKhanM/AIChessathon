@@ -6,7 +6,7 @@ A legal fallback is established before expensive work; only completed
 iterations publish their principal variation.
 
 Technique provenance: selective reductions follow published Stockfish,
-Ethereal and Weiss designs; see THIRD_PARTY_NOTICES.md. Constants are
+Ethereal and Weiss designs (see README.md). Constants are
 heuristic configuration and require complete-engine measurement.
 
 Draw estimates depend on history and counters. Null moves are search
@@ -102,11 +102,7 @@ _init_rays()
 
 
 # ---------------------------------------------------------------------------
-# Tunable parameters — every pruning/reduction/extension constant lives in one
-# dict so a single code path serves normal play, offline tuning and the
-# shipped build. Untuned seeds; spec 3.2 requires joint tuning in W08.
-# ---------------------------------------------------------------------------
-
+# Search defaults shared by both backends.
 DEFAULT_PARAMS = {
     "rfp_depth": 8,
     "rfp_margin": 80,
@@ -118,12 +114,7 @@ DEFAULT_PARAMS = {
     "nmp_depth_div": 3,
     "nmp_eval_div": 200,
     "nmp_eval_max": 3,
-    # Below this depth an NMP fail-high is trusted without verification.
-    # Default 0 = every fail-high at every depth is verified: zugzwang risk
-    # does not vanish at shallow depth and an unverified null cutoff is how
-    # phantom scores enter the TT (R6/R7: verify was unreachable at d<=13,
-    # i.e. the entire production range). W08 may re-raise the floor if
-    # measurements justify skipping the re-search.
+    # Verify every null-move fail-high, including at shallow depths.
     "nmp_verify_depth": 0,
     "lmr_base_x100": 75,
     "lmr_div_x100": 225,
@@ -154,24 +145,7 @@ DEFAULT_PARAMS = {
 }
 
 # ---------------------------------------------------------------------------
-# Extended tunables (W08). ``DEFAULT_PARAMS`` is frozen: the compiled kernel
-# packer (engine/kernels/layout.py) asserts its key tuple equals PARAM_ORDER,
-# so nothing may be added to it. Every *other* constant that was previously
-# an embedded literal lives here with a default byte-identical to the literal
-# it replaces. Kernels consume only PARAM_ORDER entries; these extras tune
-# the Python reference path until the kernel packer extends PARAM_ORDER.
-#
-# Groups (see PARAM_GROUPS):
-#   values   — piece-value vector shared by ordering, SEE, q-gain and ProbCut
-#   ordering — move-ordering weights and capture banding
-#   nmp      — null-move guards and verification span
-#   ext      — singular/check extension shape
-#   lmr      — reduction gates and signed modifiers
-#   lmp      — late-move-count policy
-#   driver   — iterative-deepening / aspiration / effort policy
-#   hist     — history/correction update coefficients (applied to the tables)
-# ---------------------------------------------------------------------------
-
+# Layout.PARAM_ORDER packs both parameter groups into the compiled context.
 TUNING_EXTRA = {
     # values (ordering/SEE/gain; the eval function's own scale is unaffected)
     "val_pawn": 100,
@@ -238,9 +212,6 @@ TUNING_EXTRA = {
     "eval_clamp": 20000,
 }
 
-# The complete tuning surface: every overridable constant. Defaults are the
-# pre-W08 literals; ``Searcher(params=...)`` and ``load_search_params`` merge
-# over this.
 PARAM_DEFAULTS = {**DEFAULT_PARAMS, **TUNING_EXTRA}
 
 # (lo, hi) bounds for every tunable: loader validation and the SPSA range.
@@ -449,7 +420,7 @@ def load_search_params(source: dict | str | Path | None) -> dict:
     return out
 
 
-# Recorded reasons (spec 3.2: "record WHY a branch was reduced or pruned").
+# Reasons for branch reductions and pruning.
 REASONS = (
     "tt_cut",
     "mate_dist",
@@ -508,11 +479,7 @@ def build_lmr_table(base_x100: int, div_x100: int) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Stand-in static evaluation (W03 baseline). The real F512-EF evaluator lands
-# in W02/W05; Searcher accepts ``eval_fn`` so this swaps out without touching
-# the search. Material + compact piece-square tables, side-to-move centipawns.
-# ---------------------------------------------------------------------------
-
+# Classical baseline, scored in centipawns from the side to move.
 _PSQT = {
     PAWN: (
         0,
@@ -979,7 +946,7 @@ def see_ge(
     threshold is non-positive — the caller decides, never a silent discard.
 
     ``pval``/``see_value`` default to the module value vector; a Searcher
-    passes its tuned vectors (W08 params ``val_*``).
+    passes its tuned vectors (``val_*``).
     """
     pv = PVAL if pval is None else pval
     sv = SEE_VALUE if see_value is None else see_value
@@ -1200,7 +1167,7 @@ class Searcher:
 
     ``eval_fn(board) -> int`` returns the RAW static evaluation in centipawns
     from the side to move — never a corrected score. ``on_make``/``on_unmake``
-    callbacks let a W05 accumulator subscribe to the same transactional
+    callbacks let an accumulator subscribe to the same transactional
     unwind the abort gate exercises.
     """
 
@@ -1261,10 +1228,7 @@ class Searcher:
         self.stats = {name: 0 for name in REASONS}
         self.now = now or time.monotonic_ns
 
-        # Poll mask sized for THIS interpreter: pure-Python nodes cost ~200us
-        # each, so a 16-node quantum bounds the clock slack to ~3ms — inside
-        # the 8ms unwind margin. The compiled kernel (W05/W08) restores the
-        # large DEFAULT_CHECK_MASK where nodes cost ~0.2us.
+        # Python nodes cost more than compiled nodes, so poll more often.
         self._check_mask = check_mask
 
         self.info = Info()
@@ -1632,8 +1596,10 @@ class Searcher:
             self.ss_move[ply + 4] = m
             self.ss_piece[ply + 4] = piece
             self._make(ply, m)
-            score = -self._qs(-beta, -alpha, ply + 1)
-            self._unmake(ply, m)
+            try:
+                score = -self._qs(-beta, -alpha, ply + 1)
+            finally:
+                self._unmake(ply, m)
             if self.deadline.stop:
                 return 0
             if score > best:
@@ -1728,15 +1694,7 @@ class Searcher:
                 self._note("mate_dist", ply)
                 return alpha
         else:
-            # Root adjudication must agree with the official referee
-            # exactly: ordinary outcome() (mate > insufficient > stalemate >
-            # seventyfive > fivefold), then threefold, then fifty-move, then
-            # absolute ply >= PLY_CAP — a mate delivered at the cap is
-            # decided by the earlier terminal check, never by the cap. The
-            # in-tree _draw_score heuristic (any repeat = draw) is NOT the
-            # referee's rule: at the root the real threefold/fivefold counts
-            # apply. referee_terminal encodes that ordering; it is diffed
-            # 1:1 against the referee over the 50k-position gate.
+            # At the root a twofold repetition is still playable.
             if self.state is not None:
                 term = referee_terminal(self.state)
                 if term is not None:
@@ -1888,9 +1846,11 @@ class Searcher:
                 self.ss_move[ply + 4] = 0
                 self.ss_piece[ply + 4] = -1
                 self._make_null(ply)
-                score = -self._ab(depth - r, -beta, -beta + 1, ply + 1, 0, 1 - cut_node)
-                self._unmake_null(ply)
-                self.ss_null[ply + 4] = 0
+                try:
+                    score = -self._ab(depth - r, -beta, -beta + 1, ply + 1, 0, 1 - cut_node)
+                finally:
+                    self._unmake_null(ply)
+                    self.ss_null[ply + 4] = 0
                 if self.deadline.stop:
                     return 0
                 if score >= beta:
@@ -1969,17 +1929,19 @@ class Searcher:
                     self.ss_move[ply + 4] = m2
                     self.ss_piece[ply + 4] = board._sq[m2 & 63]
                     self._make(ply, m2)
-                    v = -self._qs(-pc_beta, -pc_beta + 1, ply + 1)
-                    if v >= pc_beta and depth - params["pc_depth"] > 0:
-                        v = -self._ab(
-                            depth - params["pc_depth"],
-                            -pc_beta,
-                            -pc_beta + 1,
-                            ply + 1,
-                            0,
-                            1,
-                        )
-                    self._unmake(ply, m2)
+                    try:
+                        v = -self._qs(-pc_beta, -pc_beta + 1, ply + 1)
+                        if v >= pc_beta and depth - params["pc_depth"] > 0:
+                            v = -self._ab(
+                                depth - params["pc_depth"],
+                                -pc_beta,
+                                -pc_beta + 1,
+                                ply + 1,
+                                0,
+                                1,
+                            )
+                    finally:
+                        self._unmake(ply, m2)
                     if self.deadline.stop:
                         return 0
                     if v >= pc_beta:
@@ -2092,7 +2054,7 @@ class Searcher:
                     # checks are the class of move forced mates hide in, and
                     # a check that mates but is never searched leaves a
                     # poisoned bound in the TT which every later iteration
-                    # re-serves (the R6/R7 KRK mate-in-2 loss). `-1` = the
+                    # re-serves (the KRK mate-in-two regression). `-1` = the
                     # (relatively costly) check test has not run yet.
                     checking = -1
                     if quiet_count >= lmp_limit:
@@ -2185,97 +2147,96 @@ class Searcher:
             self.ss_piece[ply + 4] = piece
             nodes_before = info.nodes
             self._make(ply, m)
-            gives_check = in_check(board)
-            ext = (
-                params["check_ext"]
-                if (
-                    gives_check
-                    and depth < params["check_ext_depth"]
-                    and ply < params["check_ply_cap_mult"] * info.root_depth
-                )
-                else 0
-            )
-            if ext:
-                self._note("check_ext", ply, m, detail={"d": depth})
-            if singular and (m & 0x7FFF) == tt_move16:
-                ext = singular
-            new_depth = depth - 1 + ext
-            score = -INF
-            do_full = True
-            if (
-                depth >= params["lmr_min_depth"]
-                and moves_seen > (params["lmr_gate_pv"] if is_pv else params["lmr_gate_nonpv"])
-                and (is_quiet or mscore < 0)
-            ):
-                r = lmr_r
-                if not improving:
-                    r += params["lmr_not_improving"]
-                if cut_node:
-                    r += params["lmr_cut_node"]
-                if is_pv:
-                    r -= params["lmr_pv"]
-                if mscore >= S_KILLER:
-                    r -= params["lmr_killer"]
-                elif is_quiet:
-                    r -= mscore // params["lmr_hist_div"]
-                lo_r = params["lmr_min_r"]
-                hi_r = new_depth - params["lmr_max_sub"]
-                if hi_r < lo_r:
-                    hi_r = lo_r
-                if r < lo_r:
-                    r = lo_r
-                elif r > hi_r:
-                    r = hi_r
-                if r > 0:
-                    self._note(
-                        "lmr",
-                        ply,
-                        m,
-                        detail={
-                            "d": depth,
-                            "r": r,
-                            "nd": new_depth,
-                            "a": alpha,
-                            "b": beta,
-                            "cn": cut_node,
-                        },
+            try:
+                gives_check = in_check(board)
+                ext = (
+                    params["check_ext"]
+                    if (
+                        gives_check
+                        and depth < params["check_ext_depth"]
+                        and ply < params["check_ply_cap_mult"] * info.root_depth
                     )
-                    score = -self._ab(new_depth - r, -alpha - 1, -alpha, ply + 1, 0, 1)
-                    if self.deadline.stop:
-                        # Never start a re-search whose result the unwind
-                        # discards — exit through unmake now.
-                        self._unmake(ply, m)
-                        return 0
-                    do_full = score > alpha
-                    if do_full:
-                        # The reduced search exceeded its verification
-                        # condition: mandatory unreduced re-search.
+                    else 0
+                )
+                if ext:
+                    self._note("check_ext", ply, m, detail={"d": depth})
+                if singular and (m & 0x7FFF) == tt_move16:
+                    ext = singular
+                new_depth = depth - 1 + ext
+                score = -INF
+                do_full = True
+                if (
+                    depth >= params["lmr_min_depth"]
+                    and moves_seen > (params["lmr_gate_pv"] if is_pv else params["lmr_gate_nonpv"])
+                    and (is_quiet or mscore < 0)
+                ):
+                    r = lmr_r
+                    if not improving:
+                        r += params["lmr_not_improving"]
+                    if cut_node:
+                        r += params["lmr_cut_node"]
+                    if is_pv:
+                        r -= params["lmr_pv"]
+                    if mscore >= S_KILLER:
+                        r -= params["lmr_killer"]
+                    elif is_quiet:
+                        r -= mscore // params["lmr_hist_div"]
+                    lo_r = params["lmr_min_r"]
+                    hi_r = new_depth - params["lmr_max_sub"]
+                    if hi_r < lo_r:
+                        hi_r = lo_r
+                    if r < lo_r:
+                        r = lo_r
+                    elif r > hi_r:
+                        r = hi_r
+                    if r > 0:
                         self._note(
-                            "lmr_research",
+                            "lmr",
                             ply,
                             m,
                             detail={
                                 "d": depth,
                                 "r": r,
-                                "sc": score,
+                                "nd": new_depth,
                                 "a": alpha,
                                 "b": beta,
                                 "cn": cut_node,
                             },
                         )
-            if do_full and (not is_pv or moves_seen > 1):
-                if self.deadline.stop:
-                    self._unmake(ply, m)
-                    return 0
-                score = -self._ab(new_depth, -alpha - 1, -alpha, ply + 1, 0, 1 - cut_node)
-            if is_pv and (moves_seen == 1 or (alpha < score < beta)):
-                if do_full or score > alpha:
-                    self._note("pvs_research", ply, m)
-                if self.deadline.stop:
-                    self._unmake(ply, m)
-                    return 0
-                score = -self._ab(new_depth, -beta, -alpha, ply + 1, 1, 0)
-            self._unmake(ply, m)
+                        score = -self._ab(new_depth - r, -alpha - 1, -alpha, ply + 1, 0, 1)
+                        if self.deadline.stop:
+                            # Never start a re-search whose result the unwind
+                            # discards — exit through unmake now.
+                            return 0
+                        do_full = score > alpha
+                        if do_full:
+                            # The reduced search exceeded its verification
+                            # condition: mandatory unreduced re-search.
+                            self._note(
+                                "lmr_research",
+                                ply,
+                                m,
+                                detail={
+                                    "d": depth,
+                                    "r": r,
+                                    "sc": score,
+                                    "a": alpha,
+                                    "b": beta,
+                                    "cn": cut_node,
+                                },
+                            )
+                if do_full and (not is_pv or moves_seen > 1):
+                    if self.deadline.stop:
+                        return 0
+                    score = -self._ab(new_depth, -alpha - 1, -alpha, ply + 1, 0, 1 - cut_node)
+                if is_pv and (moves_seen == 1 or (alpha < score < beta)):
+                    if do_full or score > alpha:
+                        self._note("pvs_research", ply, m)
+                    if self.deadline.stop:
+                        return 0
+                    score = -self._ab(new_depth, -beta, -alpha, ply + 1, 1, 0)
+            finally:
+                self._unmake(ply, m)
             if self.deadline.stop:
                 return 0
             if is_quiet:
@@ -2410,23 +2371,25 @@ class Searcher:
         made = 0
         buf = self.scores[SEARCH_PATH - 1]
         probe = Probe()
-        for _ply in range(min(depth + 4, SEARCH_PATH // 2)):
-            pr = self.tt.probe_into(probe, int(board.key), _ply, None)
-            if not pr.hit or pr.move16 == 0:
-                break
-            n = generate_legal(board, buf)
-            found = 0
-            for i in range(n):
-                if (buf[i] & 0x7FFF) == pr.move16:
-                    found = buf[i]
+        try:
+            for _ply in range(min(depth + 4, SEARCH_PATH // 2)):
+                pr = self.tt.probe_into(probe, int(board.key), _ply, None)
+                if not pr.hit or pr.move16 == 0:
                     break
-            if not found:
-                break
-            pv.append(found)
-            board.make(found)
-            made += 1
-        for _ in range(made):
-            board.unmake()
+                n = generate_legal(board, buf)
+                found = 0
+                for i in range(n):
+                    if (buf[i] & 0x7FFF) == pr.move16:
+                        found = buf[i]
+                        break
+                if not found:
+                    break
+                pv.append(found)
+                board.make(found)
+                made += 1
+        finally:
+            for _ in range(made):
+                board.unmake()
         return pv
 
     def search(
@@ -2451,10 +2414,12 @@ class Searcher:
         result = SearchResult()
         board = state.board
 
-        # Legal fallback BEFORE any expensive work (spec 3.4).
+        # Set the fallback before any expensive work.
         n_root = generate_legal(board, self.moves[0])
         if n_root == 0:
-            result.aborted = True
+            self._begin(state, hard_ns, node_limit)
+            result.score = -MATE if in_check(board) else DRAW
+            result.elapsed_ms = (self.now() - started) / 1e6
             return result
         fallback = self.moves[0][0]
         if root_hint:
@@ -2532,6 +2497,7 @@ class Searcher:
                 # the in-flight iteration's root results were discarded; it
                 # is telemetry, never a provenance claim on the move.
                 result.aborted = True
+                result.fallback_used = result.depth == 0
                 result.partial = True
                 break
             result.move = self.info.root_best
@@ -2606,9 +2572,8 @@ class Searcher:
     ) -> str:
         """Full move-choice path: fallback → stored answer → bounded search.
 
-        ``root_answer`` is the book/TB hook (engine.assets, W09): it may
-        return a move int, a UCI string, or None. Any miss or exception falls
-        back to search; any search failure falls back to the first legal move.
+        A book or tablebase callback may return a move int, a UCI string
+        or None. A missing, illegal or failed lookup falls back to search.
         """
         board = state.board
         n = generate_legal(board, self.moves[0])
@@ -2636,7 +2601,7 @@ class Searcher:
         )
         move = res.move or fallback
         # Legality recheck against a freshly generated list before returning
-        # (spec 3.1): nothing inside the tree may produce an illegal move.
+        # to guard against a stale or corrupt table entry.
         n2 = generate_legal(board, self.moves[0])
         legal = False
         for i in range(n2):

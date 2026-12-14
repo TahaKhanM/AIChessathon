@@ -25,7 +25,7 @@ import numpy as np
 
 from engine.board import BK, WK, Board, move_to_uci, snapshot
 from engine.clock import now_ns
-from engine.clock_b import SoftAllocator, SoftScaler
+from engine.clock_b import SoftAllocator, SoftScaler, committed_move
 from engine.evaluate import Evaluator, EvalWeights
 from engine import model_io
 from engine.movegen import generate_legal
@@ -43,13 +43,9 @@ PLY_CAP = 600
 OPENING_BOOK_MAX_FULLMOVE = 20
 TB_MAX_PIECES = 7
 DEFAULT_TT_MIB = 128
-# Pure-Python nodes cost ~0.3-0.8 ms each once the Numba evaluator is on the
-# path; mask 7 bounds post-deadline slack to ~4-6 ms inside the 8 ms unwind
-# margin (search.check_mask default 15 was sized against ~0.2 ms nodes).
+# The slow reference search reads the clock once every eight nodes.
 CHECK_MASK = 7
-# Deterministic bounded-random weights for the qualification build. When the
-# NPS-FALSIFIER artifact lands it is a byte-identical-format RXF1 file and
-# only the seed/provenance change.
+# Seed used by deterministic test runs.
 DEFAULT_SEED = 0x8F512E
 MODEL_VERSION = 1
 UTILITY_VERSION = 0
@@ -102,23 +98,22 @@ def model_dict_from_weights(w: EvalWeights, meta: dict | None = None) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def read_model_frugal(blob: bytes) -> dict:
-    """Backward-compatible alias for ``model_io.read_model``.
-
-    The bounded chunked decode now lives in ``engine.model_io`` itself
-    (``DECODE_CHUNK_FIELDS``-field chunks through the same oracle-exact
-    kernel): the unbounded whole-section path no longer exists, so this
-    alias simply forwards to the canonical loader. Kept for callers that
-    predate the promotion.
-    """
-    return model_io.read_model(blob)
+read_model_frugal = model_io.read_model
 
 
 def load_weights(path: str | Path) -> tuple[EvalWeights, dict]:
-    """Load an RXF1 container stored as a uint8 ``.npy`` (weights.npy)."""
-    blob = np.load(Path(path), allow_pickle=False).tobytes()
-    model = read_model_frugal(blob)
-    return weights_from_model_dict(model), model.get("_meta", {})
+    """Read a trainer export or the uint8 NumPy wrapper used in submissions."""
+    with Path(path).open("rb") as fh:
+        wrapped = fh.read(6) == b"\x93NUMPY"
+        fh.seek(0)
+        if wrapped:
+            data = np.load(fh, allow_pickle=False)
+            if data.dtype != np.uint8 or data.ndim != 1:
+                raise model_io.ModelFormatError("expected a one-dimensional uint8 container")
+            blob = data.tobytes()
+        else:
+            blob = fh.read()
+    return _weights_from_blob(blob)
 
 
 # ---------------------------------------------------------------------------
@@ -193,8 +188,7 @@ class Agent:
         self.fallback_events = 0
         self.moves_played = 0
         self.last_result: SearchResult | None = None
-        # Book/TB membership table (spec 6): v0 ships none; the gate still
-        # runs and misses cleanly. Tests inject fakes through this slot.
+        # Optional opening book or tablebase lookup.
         self.root_table: Callable[[GameState], int | str | None] | None = None
 
     # -- evaluator plumbing --------------------------------------------------
@@ -294,7 +288,7 @@ class Agent:
             )
         return st
 
-    # -- root eligibility gate (spec 3.4 / assets contract) -------------------
+    # -- root eligibility gate -------------------
 
     def _root_answer(self, state: GameState) -> tuple[str | None, str]:
         """Return (uci, "hit"|"miss"|"ineligible"); never raises."""
@@ -368,7 +362,7 @@ class Agent:
 
     def get_move(self, fen: str, time_left_ms: int) -> str:
         t0 = time.perf_counter_ns()
-        # 1. Parse/validate + establish a legal fallback before expensive work.
+        # Parse/validate + establish a legal fallback before expensive work.
         try:
             incoming = Board.from_fen(fen)
             if incoming._bb[WK] == 0 or incoming._bb[BK] == 0:
@@ -399,9 +393,9 @@ class Agent:
 
         root_ply = incoming.absolute_ply()
         try:
-            # 2. Reconcile observed history (unknown-prefix kept on reset).
+            # Reconcile observed history (unknown-prefix kept on reset).
             state = self._reconcile(fen, incoming)
-            # 3. Sync the incremental accumulator to the current root.
+            # Sync the incremental accumulator to the current root.
             try:
                 self.evaluator.set_root(state.board)
                 self._stack_ok = True
@@ -417,7 +411,7 @@ class Agent:
                     }
                 )
 
-            # 4. Root-terminal agreement with the referee (spec 3.2): a root
+            # Root-terminal agreement with the referee: a root
             # the referee has already adjudicated — fifty-move, threefold,
             # ply cap, insufficient material — is never searched as a live
             # position. Any legal move is a correct reply to a decided game.
@@ -436,21 +430,26 @@ class Agent:
                 )
                 uci = fallback_uci
             else:
-                # 5. Root eligibility gate -> stored answer or search.
+                # Root eligibility gate -> stored answer or search.
                 answer, gate = self._root_answer(state)
                 if answer is not None:
                     uci = answer
                 else:
-                    # 6-8. Bounded ID-PVS + qsearch over TT/histories/evaluator.
+                    # Bounded ID-PVS + qsearch over TT/histories/evaluator.
                     snap = snapshot(state.board)
                     result, alloc = self._search(state, time_left_ms)
+                    if not self._stack_ok:
+                        # A degraded search has stored classical scores under
+                        # the neural model's key. Never reuse them next turn.
+                        self.searcher.new_game()
                     if snapshot(state.board) != snap:
                         # A search escape left the root board desynced: rebuild
                         # from the observed FEN (history resets surface next call).
                         self.fallback_events += 1
                         _emit({"event": "fallback", "reason": "fallback:board_desync"})
-                        self.state = GameState(
-                            incoming,
+                        # incoming can alias the search board on the first turn.
+                        self.state = GameState.from_fen(
+                            fen,
                             model_version=self.model_version,
                             utility_version=self.utility_version,
                         )
@@ -465,14 +464,8 @@ class Agent:
                                 "reason": "fallback:search_no_result",
                             }
                         )
-                    # 9. Committed-move selection: the played move is the
-                    # last COMPLETED iteration's PV head. Post-W03-repair,
-                    # result.move is always that committed move — this guard
-                    # is a second belt, kept in case result.move and the PV
-                    # ever diverge again.
-                    move = 0
+                    move = committed_move(result, fallback)
                     if result is not None:
-                        move = result.pv[0] if result.pv else result.move
                         if result.partial and result.pv and result.move != result.pv[0]:
                             _emit(
                                 {
@@ -482,7 +475,7 @@ class Agent:
                                     "depth": result.depth,
                                 }
                             )
-                    # 10. Legality recheck against a freshly generated list.
+                    # Legality recheck against a freshly generated list.
                     n2 = generate_legal(state.board, _MOVES)
                     legal = any(_MOVES[i] == move for i in range(n2))
                     if not legal:
@@ -584,11 +577,9 @@ def init(
     warm: bool = True,
     emit: bool = True,
 ) -> Agent:
-    """Build the wired agent. Idempotent; returns the process singleton.
+    """Initialize the process agent from RXF1 bytes or a model path.
 
-    ``model`` may be a path to ``weights.npy`` (uint8 npy holding the RXF1
-    container), raw RXF1 bytes, or ``None`` to generate the deterministic
-    bounded-random qualification weights via ``EvalWeights.random``.
+    The default uses seeded random parameters for tests.
     """
     global _AGENT
     t0 = time.monotonic()

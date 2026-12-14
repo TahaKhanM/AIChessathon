@@ -45,12 +45,7 @@ def hard_deadline_ns(
 
 
 def validate_compiled_clock(tolerance_ns: int = 50_000_000) -> dict:
-    """Prove the compiled clock is monotonic and moves.
-
-    Returns a receipt. Does not import the recursive search kernel — that
-    path is owned by FIX-SEGFAULT. ``n_poll`` in ``search_nb.py`` is the
-    in-tree check; this only validates ``clock_ns`` itself.
-    """
+    """Check the kernel clock independently of recursive search."""
     from engine.kernels.nclock import clock_ns
 
     a = int(clock_ns())

@@ -103,7 +103,7 @@ def test_score_codec_unit() -> None:
 
 def test_value_context_gates_score_not_hint() -> None:
     """A stored score is not reusable under a mismatched value context, but
-    the legal move hint still is (spec 3.3 declared heuristic)."""
+    the legal move hint still is."""
     tt = TranspositionTable(mib=1)
     key = 0xAAAA5555FFFF0000
     tt.store(key, 0x2222, 300, 50, 12, BOUND_LOWER, ctx(halfmove=10), ply=0)
@@ -183,7 +183,7 @@ def test_same_key_shallow_does_not_evict_deep() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Same-key replacement policy (R6/R7 audit): worth = depth (+2 for EXACT)
+# Same-key replacement policy: worth = depth (+2 for EXACT)
 # minus 4 plies per generation of age — the same scale the cross-key cluster
 # scan uses. The incumbent is replaced only on a strict win, or on a tie when
 # the new entry is not shallower. Every decision edge is probed below.
