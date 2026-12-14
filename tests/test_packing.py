@@ -23,18 +23,6 @@ def _numeric(d: dict) -> dict:
     return {k: v for k, v in d.items() if isinstance(v, int)}
 
 
-def _diff(got: dict, ref: dict) -> dict:
-    return {k: (got.get(k), ref.get(k)) for k in ref if got.get(k) != ref.get(k)}
-
-
-def _oracle_pack(vals, bits):
-    return M.pack_signed_slow([int(v) for v in vals], bits)
-
-
-def _oracle_unpack(data, count, bits):
-    return M.unpack_signed_slow(data, count, bits)
-
-
 def test_golden_vectors() -> None:
     assert M.pack_signed([-1], 6) == b"\x3f"
     assert M.pack_signed([-1], 7) == b"\x7f"
@@ -52,35 +40,32 @@ def test_exhaustive_small_widths(bits: int) -> None:
     # every value, single-field round-trips
     for v in full:
         blob = M.pack_signed([v], bits)
-        assert blob == _oracle_pack([v], bits)
+        assert blob == M.pack_signed_slow([v], bits)
         assert M.unpack_signed(blob, 1, bits).tolist() == [v]
-        assert M.pack_signed_slow([v], bits) == blob
         assert M.unpack_signed_slow(blob, 1, bits) == [v]
     # every ordered pair
     pairs = [v for a in full for b in full for v in (a, b)]
     blob = M.pack_signed(pairs, bits)
-    assert blob == _oracle_pack(pairs, bits)
+    assert blob == M.pack_signed_slow(pairs, bits)
     assert M.unpack_signed(blob, len(pairs), bits).tolist() == pairs
-    # every triple for 6-bit, the full range as one stream for 7-bit
+    # Follow each ordered pair with a boundary value or zero.
     triples = [v for a in full for b in full for c in (lo, 0, hi) for v in (a, b, c)]
     blob = M.pack_signed(triples, bits)
-    assert blob == _oracle_pack(triples, bits)
+    assert blob == M.pack_signed_slow(triples, bits)
     assert M.unpack_signed(blob, len(triples), bits).tolist() == triples
 
 
 def test_random_9bit_ten_million() -> None:
-    """Gate 2b: >=10,000,000 random 9-bit values, bit-for-bit vs the oracle."""
     rng = _rng(20260911)
     total = 0
     for _ in range(20):  # 20 x 500,001 = 10,000,020 values
         vals = rng.integers(-256, 256, size=500_001)
         ours = M.pack_signed(vals, 9)
-        theirs = _oracle_pack(vals, 9)
-        assert ours == theirs
-        assert M.unpack_signed(ours, vals.size, 9).tolist() == [int(v) for v in vals]
-        assert _oracle_unpack(ours, vals.size, 9) == [int(v) for v in vals]
+        expected = vals.tolist()
+        assert ours == M.pack_signed_slow(expected, 9)
+        assert M.unpack_signed(ours, vals.size, 9).tolist() == expected
+        assert M.unpack_signed_slow(ours, vals.size, 9) == expected
         total += vals.size
-    print(f"\n9-bit random round-trips vs oracle: {total:,} values, bit-identical")
     assert total >= 10_000_000
 
 
@@ -89,15 +74,14 @@ def test_codec_rejects() -> None:
         with pytest.raises(ValueError):
             M.pack_signed([bad], bits)
         with pytest.raises(ValueError):
-            _oracle_pack([bad], bits)
+            M.pack_signed_slow([bad], bits)
     with pytest.raises(ValueError):
         M.unpack_signed(b"", 1, 6)  # too short
     with pytest.raises(ValueError):
         M.unpack_signed(b"\x00\x00", 1, 6)  # too long
-    with pytest.raises(ValueError):
-        M.unpack_signed(b"\xff\xff", 1, 6)  # nonzero terminal padding
-    with pytest.raises(ValueError):
-        _oracle_unpack(b"\xff\xff", 1, 6)
+    for unpack in (M.unpack_signed, M.unpack_signed_slow):
+        with pytest.raises(ValueError, match="padding"):
+            unpack(b"\xff", 1, 6)
     with pytest.raises(TypeError):
         M.pack_signed([1.5], 9)
     with pytest.raises(ValueError):
@@ -115,16 +99,8 @@ def test_codec_contract_limits_are_tighter_than_field() -> None:
 
 
 def test_byte_accounting_matches_architecture_json() -> None:
-    raw = M.payload_accounting(512, packed=False)
-    packed = M.payload_accounting(512, packed=True)
-    raw_ref = _numeric(ARCH["reference_raw_accounting"])
-    packed_ref = _numeric(ARCH["reference_packed_accounting"])
-    print("\nraw   :", raw)
-    print("ref   :", raw_ref)
-    assert raw == raw_ref, _diff(raw, raw_ref)
-    print("packed:", packed)
-    print("ref   :", packed_ref)
-    assert packed == packed_ref, _diff(packed, packed_ref)
+    assert M.payload_accounting(512, packed=False) == _numeric(ARCH["reference_raw_accounting"])
+    assert M.payload_accounting(512, packed=True) == _numeric(ARCH["reference_packed_accounting"])
     # Alternative widths exercise the general byte accounting formula.
     for width, raw_size, packed_size in (
         (384, 30825888, 24715680),
@@ -156,44 +132,24 @@ def _zeroed_model(**overrides) -> dict:
         "psqt_b": np.zeros((8,), np.int32),
         "_meta": {"name": "w02-zero", "scale_num": 1, "scale_shift": 0},
     }
-    for k, v in overrides.items():
-        model[k] = v
-    return model
+    return model | overrides
 
 
-def _edge_model() -> dict:
-    """Every section at its declared limit values."""
-    m = _zeroed_model()
-    m["bias"][:] = -2040
-    m["psq"][:] = 255
-    m["thr"][:] = -63
-    m["pp"][:] = 31
-    return m
-
-
-_META_JSON = b'{"name": "w02-zero", "scale_num": 1, "scale_shift": 0}'
-
-
-def test_model_roundtrip_packed_sizes() -> None:
-    blob = M.write_model(_edge_model(), packed=True)
-    expected = ARCH["reference_packed_accounting"]["numeric_payload_bytes"]
-    assert len(blob) == M.HEADER_BYTES + len(_META_JSON) + expected
-    model = M.read_model(blob)
-    assert model["psq"].dtype == np.int16
-    assert model["thr"].dtype == np.int8
-    assert model["pp"].dtype == np.int8
+@pytest.mark.parametrize("packed", [False, True])
+def test_model_roundtrip_sizes(packed: bool) -> None:
+    model = _zeroed_model()
+    model["bias"].fill(-2040)
+    model["psq"].fill(255)
+    model["thr"].fill(-63)
+    model["pp"].fill(31)
+    blob = M.write_model(model, packed=packed)
+    accounting = "reference_packed_accounting" if packed else "reference_raw_accounting"
+    meta = json.dumps(model["_meta"], sort_keys=True).encode()
+    assert len(blob) == M.HEADER_BYTES + len(meta) + ARCH[accounting]["numeric_payload_bytes"]
+    decoded = M.read_model(blob)
+    assert decoded["_meta"] == model["_meta"]
     for name in ("psq", "thr", "pp", "bias", "head_w3", "psqt_w"):
-        np.testing.assert_array_equal(model[name], _edge_model()[name])
-    assert model["_meta"]["name"] == "w02-zero"
-
-
-def test_model_roundtrip_raw_sizes() -> None:
-    blob = M.write_model(_edge_model(), packed=False)
-    meta_len = len(b'{"name": "w02-zero", "scale_num": 1, "scale_shift": 0}')
-    expected = ARCH["reference_raw_accounting"]["numeric_payload_bytes"]
-    assert len(blob) == M.HEADER_BYTES + meta_len + expected
-    model = M.read_model(blob)
-    np.testing.assert_array_equal(model["psq"], _edge_model()["psq"])
+        np.testing.assert_array_equal(decoded[name], model[name], strict=True)
 
 
 def test_model_random_roundtrip() -> None:
@@ -213,54 +169,41 @@ def test_model_random_roundtrip() -> None:
 def test_model_header_and_hash_validation() -> None:
     blob = M.write_model(_zeroed_model(), packed=True)
     M.read_model(blob)
-    # corrupt one payload byte -> hash mismatch
+    for offset, error in (
+        (0, "magic"),
+        (4, "version"),
+        (8, "dimensions"),  # channels
+        (10, "dimensions"),  # PSQ rows
+        (-1, "hash"),
+        (M.HEADER_BYTES + 1000, "hash"),
+    ):
+        bad = bytearray(blob)
+        bad[offset] ^= 1
+        with pytest.raises(M.ModelFormatError, match=error):
+            M.read_model(bytes(bad))
+    for truncated in (blob[:-5], blob[: M.HEADER_BYTES // 2]):
+        with pytest.raises(M.ModelFormatError):
+            M.read_model(truncated)
+
     bad = bytearray(blob)
-    bad[-1] ^= 1
-    with pytest.raises(M.ModelFormatError):
+    bad[M.HEADER_BYTES - 32 : M.HEADER_BYTES] = hashlib.sha256(b"forgery").digest()
+    with pytest.raises(M.ModelFormatError, match="hash"):
         M.read_model(bytes(bad))
-    # bad magic
-    bad = bytearray(blob)
-    bad[0] = ord("X")
-    with pytest.raises(M.ModelFormatError):
-        M.read_model(bytes(bad))
-    # truncated
-    with pytest.raises(M.ModelFormatError):
-        M.read_model(blob[:-5])
-    with pytest.raises(M.ModelFormatError):
-        M.read_model(blob[: M.HEADER_BYTES // 2])
-    # version / dim corruption -> either hash or schema validation trips
-    bad = bytearray(blob)
-    bad[4] = 9  # version
-    with pytest.raises(M.ModelFormatError):
-        M.read_model(bytes(bad))
-    bad = bytearray(blob)
-    bad[16] ^= 0xFF  # psq_rows byte
-    with pytest.raises(M.ModelFormatError):
-        M.read_model(bytes(bad))
-    # a header whose declared payload is shorter than the blob
-    short = _zeroed_model()
-    short["_meta"] = {}
-    blob2 = M.write_model(short, packed=True)
-    hacked = bytearray(blob2)
-    hacked[8:12] = (256).to_bytes(4, "little")  # channels != 512
-    with pytest.raises(M.ModelFormatError):
-        M.read_model(bytes(hacked))
 
 
-def test_model_hash_actually_verified() -> None:
-    """Flip a bit inside a packed section and recompute nothing -> reject."""
-    blob = M.write_model(_edge_model(), packed=True)
-    mid = M.HEADER_BYTES + len(_META_JSON) + 1000
-    bad = bytearray(blob)
-    bad[mid] ^= 0x40
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"scale_shift": -1},
+        {"scale_shift": 64},
+        {"neural_bound": 27952},
+        {"scale_num": 2**62},
+        {"scale_num": 1.5},
+    ],
+)
+def test_model_rejects_invalid_output_transform(meta):
     with pytest.raises(M.ModelFormatError):
-        M.read_model(bytes(bad))
-    # and a forged hash is of course rejected too
-    bad2 = bytearray(blob)
-    bad2[mid] ^= 0x40
-    bad2[M.HEADER_BYTES - 32 :] = hashlib.sha256(b"forgery").digest()
-    with pytest.raises(M.ModelFormatError):
-        M.read_model(bytes(bad2))
+        M.write_model(_zeroed_model(_meta=meta))
 
 
 def test_pack_chunks_and_unsigned_overflow(monkeypatch):
@@ -268,7 +211,7 @@ def test_pack_chunks_and_unsigned_overflow(monkeypatch):
     for bits in (6, 7, 9, 16):
         values = np.arange(-10, 11, dtype=np.int32)
         blob = M.pack_signed(values, bits)
-        assert blob == _oracle_pack(values, bits)
+        assert blob == M.pack_signed_slow(values.tolist(), bits)
         np.testing.assert_array_equal(M.unpack_signed(blob, len(values), bits), values)
     with pytest.raises(ValueError):
         M.pack_signed(np.array([2**64 - 1], dtype=np.uint64), 9)

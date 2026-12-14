@@ -1,8 +1,4 @@
-"""Run iterative deepening in Python and recurse in Numba.
-
-The compiled search shares the transposition table's underlying array,
-so Python can inspect entries after a search.
-"""
+"""Run iterative deepening in Python and recurse in Numba."""
 
 from __future__ import annotations
 
@@ -12,7 +8,7 @@ from collections.abc import Callable
 import numpy as np
 
 from engine.board import Board
-from engine.clock import IterationScaler
+from engine.clock import DEFAULT_CHECK_MASK, IterationScaler
 from engine.movegen import generate_legal, in_check
 from engine.search import (
     DRAW,
@@ -20,7 +16,6 @@ from engine.search import (
     MAX_DEPTH,
     MATE,
     MATE_IN_MAX,
-    SEARCH_PATH,
     SearchDriver,
     SearchResult,
 )
@@ -32,21 +27,17 @@ from engine.kernels import search_nb as SN
 
 
 class CompiledSearcher(SearchDriver):
-    """Drop-in compiled counterpart of ``engine.search.Searcher``.
-
-    Set eval_kind=0 for the classical evaluator or 1 for an F512 model.
-    The transposition table shares storage with the Python implementation.
-    """
+    """Use the classical evaluator by default or pass F512 weights."""
 
     def __init__(
         self,
         tt: TranspositionTable | None = None,
         history=None,
-        eval_fn=None,  # kept for signature parity; unused
+        eval_fn=None,
         params: dict[str, int] | None = None,
         trace: bool = False,
         now: Callable[[], int] | None = None,
-        check_mask: int = 2047,
+        check_mask: int = DEFAULT_CHECK_MASK,
         weights=None,
         eval_kind: int = 0,
     ) -> None:
@@ -74,18 +65,25 @@ class CompiledSearcher(SearchDriver):
         )
         self._v = L.views(self.ctx)
         self.st = self._v["st"]
-        # The kernel owns the history regions — expose shaped views so tests
-        # and the abort gate can inspect/mirror the oracle's HistoryTables.
         self.hist = None
         self.state: GameState | None = None
         self.board: Board = Board()
 
+    def new_game(self) -> None:
+        """Clear the table and all learned ordering and correction scores."""
+        self.tt.clear()
+        self.ctx[L.A32][L.X_HQUIET : L.X_PSQTA] = 0
+
     def _sync_state(self, state: GameState) -> None:
-        """Copy game position + known history into the arenas."""
+        """Copy the root position, known history and shared table metadata."""
         self.state = state
         self.board = state.board
         L.load_board(self.ctx, state.board)
         st = self.st
+        self.tt.new_search()
+        st[L.I_AGE] = self.tt.age
+        st[L.I_WRITES] = self.tt.writes
+        st[L.I_REPLACES] = self.tt.replaces
         n = state._game_n
         au = self.ctx[L.AU]
         a8 = self.ctx[L.A8]
@@ -131,7 +129,7 @@ class CompiledSearcher(SearchDriver):
         started = self.now()
         result = SearchResult()
         board = state.board
-        buf = [0] * 256
+        buf = self._v["moves"][0]
         n_root = generate_legal(board, buf)
         self._sync_state(state)
         # Early exits must not report counters or moves from the last call.
@@ -142,11 +140,11 @@ class CompiledSearcher(SearchDriver):
             result.score = -MATE if in_check(board) else DRAW
             result.elapsed_ms = (self.now() - started) / 1e6
             return result
-        fallback = buf[0]
+        fallback = int(buf[0])
         if root_hint:
             for i in range(n_root):
                 if (buf[i] & 0x7FFF) == (root_hint & 0x7FFF):
-                    fallback = buf[i]
+                    fallback = int(buf[i])
                     break
         result.move = fallback
 
@@ -156,9 +154,7 @@ class CompiledSearcher(SearchDriver):
             result.score = DRAW if term[0] == "draw" else -MATE
             result.elapsed_ms = (self.now() - started) / 1e6
             return result
-        # The kernel clock's epoch differs from time.monotonic_ns on some
-        # platforms, so pass the remaining *budget* (ns) — k_begin anchors
-        # it against its own clock_ns() stamp.
+        # Python and the kernel may use different clock epochs.
         now = self.now()
         if hard_ns and hard_ns <= now:
             # The kernel reserves a zero duration for unlimited searches.
@@ -190,14 +186,14 @@ class CompiledSearcher(SearchDriver):
 
         for depth in range(1, max_depth + 1):
             st[L.I_ROOTSCORE] = -INF
-            st[L.I_ROOTBEST] = 0  # torn candidates may never leak out
+            st[L.I_ROOTBEST] = 0
             st[L.I_BESTNODES] = 0
             st[L.I_ROOTDEPTH] = depth
             rootsc[:n_root] = L.ROOT_SCORE_SENT
             nodes_at_iter_start = st[L.I_NODES]
-            ss_eval[: SEARCH_PATH + 4] = -INF
-            ss_null[: SEARCH_PATH + 4] = 0
-            ss_excl[: SEARCH_PATH + 4] = 0
+            ss_eval.fill(-INF)
+            ss_null.fill(0)
+            ss_excl.fill(0)
             delta = p_asp_delta
             if depth >= p_asp_min:
                 alpha = max(prev_score - delta, -INF)
@@ -272,6 +268,8 @@ class CompiledSearcher(SearchDriver):
                     and now + iter_ns * int(v["params"][L.P_next_iter_cost_pct]) // 100 >= hard_ns
                 ):
                     break
+        self.tt.writes = int(st[L.I_WRITES])
+        self.tt.replaces = int(st[L.I_REPLACES])
         result.nodes = int(st[L.I_NODES])
         result.qnodes = int(st[L.I_QNODES])
         result.elapsed_ms = (self.now() - started) / 1e6
@@ -281,7 +279,7 @@ class CompiledSearcher(SearchDriver):
         return result
 
     def _contender_gap(self, n_root: int) -> int:
-        """Score separation between the two best root moves (mirror)."""
+        """Score separation between the two best root moves."""
         rootsc = self._v["rootsc"][:n_root]
         vals = sorted((int(x) for x in rootsc if x != L.ROOT_SCORE_SENT), reverse=True)
         if len(vals) < 2:

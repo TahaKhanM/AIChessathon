@@ -1,11 +1,4 @@
-"""Scalar integer evaluator: the exact-arithmetic reference hop.
-
-Operates on already-integer weight arrays (what the export stores), in
-Python int64 arithmetic with explicit floor shifts.  This is an independent
-implementation of the same contract as ``model.F512Model.forward`` — the
-parity gate requires EXACT agreement between them — and the same arithmetic
-as ``numba_rt.evaluate`` in deployed dtypes.
-"""
+"""Independent int64 reference for the quantised F512 forward pass."""
 
 from __future__ import annotations
 
@@ -35,20 +28,7 @@ class IntegerModel:
     psqt_b: np.ndarray  # int32 [8]
 
     def array_dict(self) -> dict[str, np.ndarray]:
-        return {
-            "psq_w": self.psq_w,
-            "thr_w": self.thr_w,
-            "pp_w": self.pp_w,
-            "ft_b": self.ft_b,
-            "w1": self.w1,
-            "b1": self.b1,
-            "w2": self.w2,
-            "b2": self.b2,
-            "w3": self.w3,
-            "b3": self.b3,
-            "psqt_w": self.psqt_w,
-            "psqt_b": self.psqt_b,
-        }
+        return vars(self).copy()
 
 
 def evaluate_int(

@@ -43,15 +43,6 @@ def hist_update(value: int, bonus: int) -> int:
     return v
 
 
-def _mix64(x: int) -> int:
-    x &= 0xFFFFFFFFFFFFFFFF
-    x ^= x >> 30
-    x = (x * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
-    x ^= x >> 27
-    x = (x * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
-    return x ^ (x >> 31)
-
-
 def pawn_key(board: Board) -> int:
     """Splitmix-style hash of both pawn bitboards (correction/pawn-hist index)."""
     bb = board._bb
@@ -78,30 +69,13 @@ def nonpawn_key(board: Board, color: int) -> int:
 
 
 class HistoryTables:
-    """All per-game learned ordering/correction state.
+    """Order moves by prior cutoffs and correct the raw static evaluation.
 
-    Ordering tables
-        quiet[stm][frm][to]        main quiet ("butterfly") history
-        capture[piece][to][victim] capture history, victim 0..5 (+6 = none kept
-                                   for promotion ordering uniformity)
-        cont[k][piece][to][pp][pt] continuation history: move (piece,to) scored
-                                   against the move k plies up the path
-        counter[piece][to]         refutation move for ordering bonus
-        pawn[bucket][piece][to]    pawn-structure-conditioned quiet history
-        threat[frm_th][to_th][frm][to]
-                                   quiet history conditioned on whether the
-                                   from/to squares are enemy-attacked
-
-    ``prev`` tuples are ``(piece, to)`` where ``piece`` is the full piece
-    code 0..11 of the move made k plies up the path, or ``piece == -1``
-    (``engine.board.EMPTY``) when no such move exists (root margin, or the
-    path move was a null). ``-1`` is the sentinel — never ``0``: a white
-    pawn is piece code 0 and must not collide with "no previous move".
-
-    Correction tables (value ``* CORR_GRAIN``)
-        corr[0][stm][pawn_key]     pawn-structure correction
-        corr[1][stm][nonpawn_w]    white non-pawn correction
-        corr[2][stm][nonpawn_b]    black non-pawn correction
+    Continuation rows pair each of the last two moves with a candidate.
+    The previous piece is -1 after a null move or at the root, since
+    piece 0 is a white pawn. Capture victims use 0 for none and 1 to 6
+    for pawn through king. Correction rows track pawns and each side's
+    non-pawn pieces separately.
     """
 
     __slots__ = (
@@ -206,12 +180,7 @@ class HistoryTables:
         prev2: tuple[int, int],
         bonus_cap: int = 1200,
     ) -> None:
-        """+bonus to the cutoff quiet, -bonus to every quiet tried before it.
-
-        Must be called while ``board`` still shows the node position (i.e.
-        after the cutoff move has been unmade) so piece lookups and threat
-        tests see the same occupancy the ordering scores were computed from.
-        """
+        """Reward the cutoff and penalize earlier quiet moves after undo."""
         stm = board.side
         bonus = stat_bonus(depth, bonus_cap, self.bonus_quad, self.bonus_lin, self.bonus_const)
         p1, t1 = prev1
@@ -264,14 +233,9 @@ class HistoryTables:
     def update_correction(
         self, board: Board, stm: int, depth: int, raw_static: int, best: int
     ) -> None:
-        """Move corrections toward ``best - raw_static`` (the correct residual).
+        """Learn the residual against the raw score.
 
-        The target is measured against the *raw* static evaluation, never the
-        already-corrected score: feeding the corrected value back solves
-        C = (S - R) - C and converges to half the intended offset. Callers in
-        the search are responsible for the bound/tactical safeguards (no
-        in-check nodes, no tactical best moves, bound direction must support
-        the correction).
+        Feeding back the corrected score would halve the learned offset.
         """
         target = (best - raw_static) * CORR_GRAIN
         if target > CORR_LIMIT:

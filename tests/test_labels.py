@@ -33,16 +33,10 @@ def test_placeholder_still_exists_for_unversioned_cp():
     assert abs(cp_to_u(0.0, None) - 0.5) < 1e-12
 
 
-def test_sentinel_raises_and_does_not_decode():
+@pytest.mark.parametrize("calibration_id", [None, "", *CALIBRATIONS])
+def test_sentinel_raises_on_every_calibration(calibration_id):
     assert SENTINEL_SKIP == 32002
     assert is_sentinel_skip(32002)
-    with pytest.raises(SentinelError):
-        cp_to_u(SENTINEL_SKIP, None)
-
-
-@pytest.mark.parametrize("calibration_id", [None, "", "sigmoid-400"])
-def test_sentinel_raises_on_every_calibration(calibration_id):
-    """The guard must not be bypassable by naming a calibration."""
     with pytest.raises(SentinelError):
         cp_to_u(SENTINEL_SKIP, calibration_id)
 

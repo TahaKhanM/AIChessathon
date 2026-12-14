@@ -1,42 +1,9 @@
-"""Integer kernels, refresh caches, scalar outputs.
+"""Incremental F512 evaluation and independent NumPy checks.
 
-F512-EF-K12 uses the row maps in engine.features.
-
-- PSQ rows: ``768 * king_bucket + 384 * relative_color + 64 * piece_type +
-  oriented_square`` — ``features.psq_index``.
-- Threat rows: ``features.threat_index``, a faithful port of Stockfish
-  @59aae690 ``src/nnue/features/full_threats.{h,cpp}`` ``make_index``
-  (59,808 rows, excluded pairs land on the dimension bound and are
-  dropped).  This module adds the ``update_piece_threats`` dirty-threat
-  port (``_update_piece_threats`` / ``_proc_sliders``) that features.py
-  intentionally does not provide.
-- Pawn pairs: ``features.pawn_pair_index`` — 96 relative-colour identities
-  on ranks 2-7, file distance <= 1, dense rows ordered by
-  ``b*(b-1)//2 + a``.
-
-Layer structure
-
-    acc[persp][512] (int16, proven |.| <= 30048)
-        -> paired transform: clip halves to [0,255], widen, a*b >> 9
-           -> 256 activations in [0,127] per perspective
-        -> concat side-to-move then opponent -> x[512]
-    head = material stack min(7, max(0, (piece_count - 2) // 4)):
-        affine 512->16; clip(z>>6,0,127) ++ clip((z>>6)^2>>7,0,127) -> 32
-        affine 32->32;  clip(z>>6,0,127) ++ clip((z>>6)^2>>7,0,127) -> 64
-        concat 32+64 = 96; affine 96->4 (scalar + W/D/L logits)
-    scalar path computes only output 0: 8192 + 1024 + 96 = 9,312 MACs.
-    PSQT skip: int16[9216][8] + int32[8] biases, accumulated in int32.
-
-Hidden activation (architecture.json numeric_contract.hidden_activation):
-x = z>>6 is the UNCLIPPED shifted affine; the square branch computes
-clip((x*x)>>7, 0, 127) — sign-blind on negatives (pinned SqrClippedReLU /
-pair-activation semantic).
-
-Rounding is deterministic floor shift (two's-complement arithmetic shift,
-identical in Python, NumPy and Numba).  The leaf transform is
-cp = clip((dot + psqt) * SCALE_NUM >> SCALE_SHIFT, +-NEURAL_BOUND) in
-int64; the constants are export-fixed fields on EvalWeights, never
-runtime-edited.
+Record piece and threat changes on a shadow board before each move.
+When search needs a score, replay those changes or refresh the position
+for each king's current bucket and orientation. See engine.features for
+the feature definitions and training/architecture.json for the network.
 """
 
 from __future__ import annotations
@@ -56,7 +23,6 @@ from engine.board import (
     FLAG_PROMO,
     FLAG_PROMO_CAP,
     KING,
-    KING_ATK,
     KNIGHT,
     KNIGHT_ATK,
     MASK64,
@@ -66,9 +32,12 @@ from engine.board import (
     ROOK,
     WHITE,
     Board,
+    _CASTLE_ROOK,
     decode_move,
 )
+from engine.model_io import validate_model
 from engine.movegen import (
+    BETWEEN,
     BISHOP_NEG,
     BISHOP_POS,
     ROOK_NEG,
@@ -76,67 +45,52 @@ from engine.movegen import (
     bishop_attacks,
     rook_attacks,
 )
-import engine.movegen as _mg
 import engine.features as _features
 from engine.tt import MATE_IN_MAX
 
-# Contract constants — every value is asserted against
-# training/architecture.json by tests/test_evaluate.py; the JSON is
-# authoritative and this table exists so the runtime needs no training files.
-
-CHANNELS = 512
+CHANNELS = _features.CHANNELS
 HALF = CHANNELS // 2
-FT_CLIP_HI = 255
-PRODUCT_SHIFT = 9
-PRODUCT_MAX = 127
+FT_CLIP_HI = _features.FT_OPERAND_CLIP[1]
+PRODUCT_SHIFT = _features.PAIRED_PRODUCT_SHIFT
+PRODUCT_MAX = _features.PAIRED_PRODUCT_MAX
 
-KING_BUCKETS = 12
-PSQ_ROWS = 9216
-THREAT_ROWS = 59808
-PP_ROWS = 1488
-PP_WIDE_ROWS = 96 * 95 // 2  # 4560 triangular-index space
+KING_BUCKETS = _features.KING_BUCKETS
+PSQ_ROWS = _features.PSQ_ROWS
+THREAT_ROWS = _features.THREAT_ROWS
+PP_ROWS = _features.PP_ROWS
+PP_WIDE_ROWS = _features.PP_ALL_PAIRS
 
-PSQ_COEF_MAX = 255
-THREAT_COEF_MAX = 63
-PP_COEF_MAX = 31
-BIAS_COEF_MAX = 2040
-ACC_BOUND = 30048  # 32*255 + 256*63 + 120*31 + 2040
+PSQ_COEF_MAX = _features.PSQ_COEF_ABS_LIMIT
+THREAT_COEF_MAX = _features.THREAT_COEF_ABS_LIMIT
+PP_COEF_MAX = _features.PP_COEF_ABS_LIMIT
+BIAS_COEF_MAX = _features.BIAS_ABS_LIMIT
+ACC_BOUND = _features.ACCUMULATOR_ABS_BOUND
 
-HEAD_STACKS = 8
-HEAD_IN = 512
-L1_OUT = 16
-L1_ACT = 32
-L2_OUT = 32
-L2_ACT = 64
-SKIP = 96
-HEAD_OUT = 4
-HIDDEN_SHIFT = 6
-HIDDEN_CLIP = 127
-SQUARE_SHIFT = 7
-SCALAR_DENSE_MACS = 512 * 16 + 32 * 32 + 96  # 9,312 (scalar column only)
+HEAD_STACKS = _features.HEAD_STACKS
+HEAD_IN = _features.HEAD_INPUTS
+L1_OUT = _features.HEAD_L1
+L1_ACT = 2 * L1_OUT
+L2_OUT = _features.HEAD_L2
+L2_ACT = 2 * L2_OUT
+SKIP = L1_ACT + L2_ACT
+HEAD_OUT = _features.HEAD_OUT
+HIDDEN_SHIFT = _features.HIDDEN_AFFINE_SHIFT
+HIDDEN_CLIP = _features.HIDDEN_CLIP[1]
+SQUARE_SHIFT = _features.SQUARE_ACTIVATION_SHIFT
+SCALAR_DENSE_MACS = HEAD_IN * L1_OUT + L1_ACT * L2_OUT + SKIP
 
-PSQT_BUCKETS = 8
+PSQT_BUCKETS = HEAD_STACKS
 
 THREAT_OP_CAP = 96  # SF bound: non-castling <= 80, castling <= 36, +16 pad
 PP_OP_CAP = 64  # <=2 removed + 1 added pawn, <=17 partners each (SF uses 64)
 PSQ_OP_CAP = 8  # mover + capture + promo swap + castle rook, generous
-MAX_ACTIVE_THREATS = 256
-MAX_ACTIVE_PP = 120
-MAX_PIECES = 32
+MAX_ACTIVE_THREATS = _features.THREAT_MAX_ACTIVE
+MAX_ACTIVE_PP = _features.PP_MAX_ACTIVE
+MAX_PIECES = _features.PSQ_MAX_ACTIVE
 STACK_PLY = 2048
 
-# Deployed leaf transform (architecture.json numeric_contract.leaf_transform
-# and leaf_transform_export_defaults):
-#   cp = clip((dot + psqt) * SCALE_NUM >> SCALE_SHIFT, -NEURAL_BOUND, +NEURAL_BOUND)
-# in int64.  SCALE_NUM/SCALE_SHIFT are the canonical export defaults recorded
-# in RXF1 _meta; they are versioned with the weights, never edited beneath an
-# existing export.
 SCALE_NUM = _features.LEAF_SCALE_NUM
 SCALE_SHIFT = _features.LEAF_SCALE_SHIFT
-# Strictly below the mate band: mate-in-N scores occupy [MATE_IN_MAX, MATE).
-# A clipped neural score must never equal a mate sentinel, so the clamp is
-# MATE_IN_MAX - 1 = 27951 (spec: "bounded strictly inside mate score band;
-# enforce after exact exported transforms"; training/architecture.json).
 NEURAL_BOUND = MATE_IN_MAX - 1
 
 U64 = np.uint64
@@ -146,49 +100,19 @@ U1 = np.uint64(1)
 # Geometry tables
 
 
-def _pc(x: int) -> int:
-    return bin(x).count("1")
-
-
-def _build_luts() -> dict[str, np.ndarray]:
-    t: dict[str, np.ndarray] = {}
-    t["PAWN_ATK"] = np.asarray(PAWN_ATK, dtype=np.uint64)  # [2][64]
-    t["KNIGHT_ATK"] = np.asarray(KNIGHT_ATK, dtype=np.uint64)
-    t["KING_ATK"] = np.asarray(KING_ATK, dtype=np.uint64)
-    t["RPOS"] = np.asarray(ROOK_POS, dtype=np.uint64)
-    t["RNEG"] = np.asarray(ROOK_NEG, dtype=np.uint64)
-    t["BPOS"] = np.asarray(BISHOP_POS, dtype=np.uint64)
-    t["BNEG"] = np.asarray(BISHOP_NEG, dtype=np.uint64)
-
-    # pseudo-attacks on empty board, indexed by engine piece type 0..5
-    pseudo = np.zeros((6, 64), dtype=np.uint64)
-    for sq in range(64):
-        pseudo[KNIGHT, sq] = KNIGHT_ATK[sq]
-        pseudo[BISHOP, sq] = np.uint64(bishop_attacks(sq, 0))
-        pseudo[ROOK, sq] = np.uint64(rook_attacks(sq, 0))
-        pseudo[QUEEN, sq] = np.uint64(bishop_attacks(sq, 0) | rook_attacks(sq, 0))
-        pseudo[KING, sq] = KING_ATK[sq]
-    t["PSEUDO"] = pseudo
-
-    # ray_pass(a,b): squares on the ray from a through b, excluding a,
-    # including b and everything beyond (Stockfish RayPassBB semantics).
+def _ray_pass_table() -> np.ndarray:
+    """Squares on the ray from a through b, including b and everything beyond."""
     ray_pass = np.zeros((64, 64), dtype=np.uint64)
     for a in range(64):
-        for b in range(64):
-            if a == b:
-                continue
-            if pseudo[BISHOP, a] & (1 << b):
-                atk_a = bishop_attacks(a, 0)
-                atk_b = bishop_attacks(b, 1 << a)
-            elif pseudo[ROOK, a] & (1 << b):
-                atk_a = rook_attacks(a, 0)
-                atk_b = rook_attacks(b, 1 << a)
-            else:
-                continue
-            ray_pass[a, b] = np.uint64(atk_a & (atk_b | (1 << b)))
-    t["RAY_PASS"] = ray_pass
+        for attacks in (bishop_attacks, rook_attacks):
+            rays = attacks(a, 0)
+            for b in _features._pop_lsb_iter(rays):
+                ray_pass[a, b] = rays & (attacks(b, 1 << a) | (1 << b))
+    return ray_pass
 
-    # pawn-pair partner mask: own file +/- 1, ranks 2..7, excluding s
+
+def _pawn_pair_masks() -> np.ndarray:
+    """Partner squares on the same or adjacent files, restricted to ranks 2–7."""
     pp_mask = np.zeros(64, dtype=np.uint64)
     file_a = 0x0101010101010101
     rank27 = 0x00FFFFFFFFFFFF00
@@ -200,65 +124,37 @@ def _build_luts() -> dict[str, np.ndarray]:
         if f < 7:
             files |= file_a << (f + 1)
         pp_mask[sq] = np.uint64(files & rank27 & ~(1 << sq))
-    t["PP_MASK"] = pp_mask
-
-    # dense pawn-pair row map — the canonical table from features.py
-    # (identity = relcolor*48 + (oriented_sq-8); rows ordered by
-    # hi*(hi-1)//2+lo).  int32 -> int32 for numba.
-    t["PP_DENSE"] = np.ascontiguousarray(_features.PP_OLD_TO_NEW, dtype=np.int32)
-
-    t["K12"] = np.asarray(_features.KING_BUCKET_LAYOUT, dtype=np.uint8)
-
-    t["POP16"] = np.asarray([_pc(i) for i in range(1 << 16)], dtype=np.uint8)
-    t["MSB8"] = np.asarray([0] + [i.bit_length() - 1 for i in range(1, 256)], dtype=np.uint8)
-    return t
+    return pp_mask
 
 
-_T = _build_luts()
-PAWN_ATK_A = _T["PAWN_ATK"]
-KNIGHT_ATK_A = _T["KNIGHT_ATK"]
-RPOS_A = _T["RPOS"]
-RNEG_A = _T["RNEG"]
-BPOS_A = _T["BPOS"]
-BNEG_A = _T["BNEG"]
-RAY_PASS_A = _T["RAY_PASS"]
-PP_MASK_A = _T["PP_MASK"]
-PP_DENSE_A = _T["PP_DENSE"]
-K12_A = _T["K12"]
-POP16_A = _T["POP16"]
-MSB8_A = _T["MSB8"]
-
-_BETWEEN_A = np.asarray(_mg.BETWEEN, dtype=np.uint64)
-_LINE_A = np.asarray(_mg.LINE, dtype=np.uint64)
-
-# Threat index LUTs — canonical tables are built by features.py exactly as
-# the pinned Stockfish full_threats.{h,cpp}; here they are re-indexed from
-# SF piece codes ((colour<<3)|(type+1)) into engine codes (colour*6+type)
-# so the kernels never pay the conversion.
+PAWN_ATK_A = np.asarray(PAWN_ATK, dtype=np.uint64)
+KNIGHT_ATK_A = np.asarray(KNIGHT_ATK, dtype=np.uint64)
+RPOS_A = np.asarray(ROOK_POS, dtype=np.uint64)
+RNEG_A = np.asarray(ROOK_NEG, dtype=np.uint64)
+BPOS_A = np.asarray(BISHOP_POS, dtype=np.uint64)
+BNEG_A = np.asarray(BISHOP_NEG, dtype=np.uint64)
+RAY_PASS_A = _ray_pass_table()
+PP_MASK_A = _pawn_pair_masks()
+PP_DENSE_A = _features.PP_OLD_TO_NEW
+K12_A = np.asarray(_features.KING_BUCKET_LAYOUT, dtype=np.uint8)
+POP16_A = np.asarray([i.bit_count() for i in range(1 << 16)], dtype=np.uint8)
+MSB8_A = np.asarray([0] + [i.bit_length() - 1 for i in range(1, 256)], dtype=np.uint8)
+_BETWEEN_A = np.asarray(BETWEEN, dtype=np.uint64)
+_CASTLE_ROOK_BY_TO = np.zeros((64, 3), dtype=np.int64)
+for _to, _rook_move in _CASTLE_ROOK.items():
+    _CASTLE_ROOK_BY_TO[_to] = _rook_move
 
 
 def _build_threat_luts() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    off = np.zeros((12, 64), dtype=np.int32)
-    sub = np.zeros((12, 64, 64), dtype=np.int16)
-    base = np.full((12, 12, 2), THREAT_ROWS, dtype=np.int32)
-    for ea in range(12):
-        sf_a = (ea % 6) + 1 + (ea // 6) * 8
-        off[ea] = _features._THREAT_OFFSETS[sf_a]
-        sub[ea] = _features._THREAT_LUT2[sf_a].astype(np.int16)
-        for ed in range(12):
-            sf_d = (ed % 6) + 1 + (ed // 6) * 8
-            base[ea, ed, 0] = _features._THREAT_LUT1[sf_a, sf_d, 0]
-            base[ea, ed, 1] = _features._THREAT_LUT1[sf_a, sf_d, 1]
+    """Index the Stockfish tables by engine piece codes once, outside the kernels."""
+    codes = np.asarray([_features._to_sf(pc) for pc in range(12)])
+    off = _features._THREAT_OFFSETS[codes]
+    sub = _features._THREAT_LUT2[codes].astype(np.int16)
+    base = _features._THREAT_LUT1[codes[:, None], codes]
     return off, sub, base
 
 
 _T_OFF, _T_SUB, _T_BASE = _build_threat_luts()
-
-
-def _orientation(ksq: int, persp: int) -> int:
-    """Square xor mask: file mirror from the perspective king's side + rank
-    flip for black.  Identical to features.orientation / OrientTBL usage."""
-    return _features.orientation(persp, ksq)
 
 
 def _frame(ksq: int, persp: int) -> int:
@@ -266,13 +162,6 @@ def _frame(ksq: int, persp: int) -> int:
     return (int(_features.king_bucket(persp, ksq)) << 1) | (
         1 if _features.orientation(persp, ksq) & 7 else 0
     )
-
-
-def _swap_pc(pc: int, persp: int) -> int:
-    """Perspective colour swap on engine codes (colour*6+type): not xor."""
-    if persp == 0:
-        return pc
-    return pc + 6 if pc < 6 else pc - 6
 
 
 def threat_row_py(persp: int, pc: int, frm: int, to: int, dpc: int, ksq: int) -> int:
@@ -345,10 +234,7 @@ def _ray_attacks(sq, occ, pos, neg):
     return atk
 
 
-# Dirty-threat op emitter — the incremental update_piece_threats port.
-# Row ids resolve through the canonical feature tables (engine/features.py
-# via _threat_row_nb/_psq_row_nb/_pp_row_from_ids); nothing below re-encodes
-# the feature set.
+# Stockfish@59aae690 update_piece_threats, adapted to engine piece codes.
 
 
 @njit(cache=True)
@@ -452,7 +338,6 @@ def _update_piece_threats(mb, bb, occ, pc, put, s, no_rays, compute_ray, dts, n)
     return n
 
 
-# --- scratch piece ops
 @njit(cache=True)
 def _sq_clear(mb, bb, occ_c, s):
     pc = mb[s]
@@ -531,28 +416,17 @@ def _do_swap(mb, bb, occ_c, occ, s, newpc, dts, nt, pops, np_):
 
 
 @njit(cache=True)
-def _castle_rook_squares(to):
-    if to == 6:
-        return 7, 5
-    if to == 2:
-        return 0, 3
-    if to == 62:
-        return 63, 61
-    return 56, 59
-
-
-@njit(cache=True)
 def _compute_dirties(mb, bb, occ_c, occ, frm, to, promo, flag, piece, captured, us, dts, pops):
     """Fill dts/pops replaying Stockfish do_move's op order on the scratch
     board arrays (mutated to the after-state). Returns counts and pawn bbs."""
     pw_b, pb_b = bb[0], bb[6]
     nt = np_ = 0
     if flag == FLAG_CASTLE:
-        rfrom, rto = _castle_rook_squares(to)
+        rook, rfrom, rto = _CASTLE_ROOK_BY_TO[to]
         occ, nt, np_ = _do_remove(mb, bb, occ_c, occ, frm, dts, nt, pops, np_)
         occ, nt, np_ = _do_remove(mb, bb, occ_c, occ, rfrom, dts, nt, pops, np_)
         occ, nt, np_ = _do_put(mb, bb, occ_c, occ, to, us * 6 + KING, dts, nt, pops, np_)
-        occ, nt, np_ = _do_put(mb, bb, occ_c, occ, rto, us * 6 + ROOK, dts, nt, pops, np_)
+        occ, nt, np_ = _do_put(mb, bb, occ_c, occ, rto, rook, dts, nt, pops, np_)
     elif flag == FLAG_EP:
         cap = to - 8 if us == WHITE else to + 8
         occ, nt, np_ = _do_remove(mb, bb, occ_c, occ, cap, dts, nt, pops, np_)
@@ -591,7 +465,6 @@ def _reverse_ops(mb, bb, occ_c, occ, ops, n):
     return occ
 
 
-# --- row resolution (ops -> per-perspective row lists)
 @njit(cache=True)
 def _threat_row_nb(a, d, fo, to_):
     idx = _T_BASE[a, d, 1 if fo < to_ else 0] + _T_OFF[a, fo] + _T_SUB[a, fo, to_]
@@ -657,10 +530,7 @@ def _psq_rows(ops, n, persp, bucket, orient, out_add, out_rem):
 
 @njit(cache=True)
 def _pp_row_from_ids(ida, idb):
-    # ids outside [0,96) mean a pawn on a back rank reached the shadow
-    # bitboards; the triangular index would read past PP_DENSE_A and the
-    # garbage "row" passes the caller's >=0 check before indexing pp_w.
-    if ida < 0 or ida >= 96 or idb < 0 or idb >= 96:
+    if ida == idb or not (0 <= ida < 96 and 0 <= idb < 96):
         return np.int32(-1)
     lo = ida if ida < idb else idb
     hi = idb if ida < idb else ida
@@ -668,66 +538,39 @@ def _pp_row_from_ids(ida, idb):
 
 
 @njit(cache=True)
-def _pp_rows(pw_b, pb_b, pw_a, pb_a, persp, orient, out_add, out_rem):
-    """Pawn-pair diffs from before/after pawn bitboards.  Both directions are
-    emitted and deduplicated by pawn identity so every pair lands once."""
-    na = nr = 0
-    rem_w = pw_b & ~pw_a
-    rem_b = pb_b & ~pb_a
-    rem_all = rem_w | rem_b
-    for c in range(2):
-        ch = rem_w if c == 0 else rem_b
-        relc = np.int32(1 if c != persp else 0)
-        allb = pw_b | pb_b
-        u = ch
-        while u:
-            a = _lsb(u)
-            u &= u - U1
-            ida = relc * 48 + (a ^ orient) - 8
-            part = allb & PP_MASK_A[a]
-            while part:
-                bsq = _lsb(part)
-                part &= part - U1
-                bc = np.int32(0 if (pw_b >> bsq) & U1 else 1)
-                relb = np.int32(1 if bc != persp else 0)
-                idb = relb * 48 + (bsq ^ orient) - 8
-                if (rem_all >> bsq) & U1 and idb < ida:
-                    continue  # both removed: emit under the higher id only
-                row = _pp_row_from_ids(ida, idb)
-                if row >= 0:
-                    if nr < out_rem.shape[0]:
-                        out_rem[nr] = row
-                    nr += 1
-    add_w = pw_a & ~pw_b
-    add_b = pb_a & ~pb_b
-    add_all = add_w | add_b
-    for c in range(2):
-        ch = add_w if c == 0 else add_b
-        relc = np.int32(1 if c != persp else 0)
-        alla = pw_a | pb_a
-        u = ch
-        while u:
-            a = _lsb(u)
-            u &= u - U1
-            ida = relc * 48 + (a ^ orient) - 8
-            part = alla & PP_MASK_A[a]
-            while part:
-                bsq = _lsb(part)
-                part &= part - U1
-                bc = np.int32(0 if (pw_a >> bsq) & U1 else 1)
-                relb = np.int32(1 if bc != persp else 0)
-                idb = relb * 48 + (bsq ^ orient) - 8
-                if (add_all >> bsq) & U1 and idb < ida:
+def _changed_pairs(pw, pb, changed_w, changed_b, persp, orient, out):
+    """Emit each pair touching a changed pawn once, even when both pawns changed."""
+    n = 0
+    changed = changed_w | changed_b
+    for color in range(2):
+        pawns = changed_w if color == WHITE else changed_b
+        while pawns:
+            a = _lsb(pawns)
+            pawns &= pawns - U1
+            ida = (color ^ persp) * 48 + (a ^ orient) - 8
+            partners = (pw | pb) & PP_MASK_A[a]
+            while partners:
+                b = _lsb(partners)
+                partners &= partners - U1
+                other = WHITE if (pw >> b) & U1 else BLACK
+                idb = (other ^ persp) * 48 + (b ^ orient) - 8
+                if (changed >> b) & U1 and idb < ida:
                     continue
                 row = _pp_row_from_ids(ida, idb)
                 if row >= 0:
-                    if na < out_add.shape[0]:
-                        out_add[na] = row
-                    na += 1
-    return na, nr
+                    if n < out.shape[0]:
+                        out[n] = row
+                    n += 1
+    return n
 
 
-# --- full enumeration (refresh)
+@njit(cache=True)
+def _pp_rows(pw_b, pb_b, pw_a, pb_a, persp, orient, out_add, out_rem):
+    removed = _changed_pairs(pw_b, pb_b, pw_b & ~pw_a, pb_b & ~pb_a, persp, orient, out_rem)
+    added = _changed_pairs(pw_a, pb_a, pw_a & ~pw_b, pb_a & ~pb_b, persp, orient, out_add)
+    return added, removed
+
+
 @njit(cache=True)
 def _enum_psq(mb, persp, bucket, orient, out):
     n = 0
@@ -820,38 +663,27 @@ def _enum_apply_persp(
     thr_buf,
     pp_buf,
 ):
-    """Full refresh of one perspective in a single kernel: enumerate PSQ,
-    threat and pawn-pair rows and accumulate.  ``psq_part`` (int32[512])
-    receives bias+PSQ rows alone for the Finny cache; the PSQ row list is
-    left in ``psq_buf``.  Accumulation runs on an int32 scratch and the
-    caller checks ``peak`` before the int16 store is committed.  Returns
-    (n_psq, n_thr, n_pp, peak)."""
+    """Rebuild one perspective. Keep bias and PSQ rows separately for the cache."""
     n_psq = _enum_psq(mb, persp, bucket, orient, psq_buf)
     n_thr = _enum_threats(mb, bb, occ, persp, orient, thr_buf)
     n_pp = _enum_pp(bb[0], bb[6], persp, orient, pp_buf)
-    n_psq_c = min(n_psq, psq_buf.shape[0])
-    n_thr_c = min(n_thr, thr_buf.shape[0])
-    n_pp_c = min(n_pp, pp_buf.shape[0])
-    tmp = np.empty(CHANNELS, np.int32)
+    if n_psq > psq_buf.size or n_thr > thr_buf.size or n_pp > pp_buf.size:
+        return n_psq, n_thr, n_pp, 0
     for c in range(CHANNELS):
-        tmp[c] = bias[c]
-        psq_part[c] = np.int32(bias[c])
+        psq_part[c] = bias[c]
+    _acc_add_rows(psq_part, psq_w, psq_buf, n_psq)
+    tmp = psq_part.copy()
     for c in range(PSQT_BUCKETS):
         psqt_acc[c] = 0
-    for r in range(n_psq_c):
-        row = psq_w[psq_buf[r]]
-        for c in range(CHANNELS):
-            psq_part[c] += row[c]
-            tmp[c] += row[c]
     peak = _acc_peak(tmp)
-    _acc_add_rows(tmp, thr_w, thr_buf, n_thr_c)
+    _acc_add_rows(tmp, thr_w, thr_buf, n_thr)
     peak = max(peak, _acc_peak(tmp))
-    _acc_add_rows(tmp, pp_w, pp_buf, n_pp_c)
+    _acc_add_rows(tmp, pp_w, pp_buf, n_pp)
     peak = max(peak, _acc_peak(tmp))
     if peak <= ACC_BOUND:
         for c in range(CHANNELS):
             acc[c] = np.int16(tmp[c])
-        _psqt_add(psqt_acc, psqt_w, psq_buf, n_psq_c)
+        _psqt_add(psqt_acc, psqt_w, psq_buf, n_psq)
     return n_psq, n_thr, n_pp, peak
 
 
@@ -906,13 +738,7 @@ def _enum_pp(pw, pb, persp, orient, out):
 
 
 class EvalWeights:
-    """Bounded integer model.  Layout mirrors the section 4.3 accounting:
-
-    psq_w  int16[9216,512]  |.|<=255        bias  int16[512] |.|<=2040
-    thr_w  int8 [59808,512] |.|<=63         pp_w  int8[1488,512] |.|<=31
-    w1 int8[8,16,512] b1 int32[8,16]   w2 int8[8,32,32] b2 int32[8,32]
-    w3 int8[8,4,96]   b3 int32[8,4]    psqt int16[9216,8] psqt_b int32[8]
-    """
+    """Integer feature tables and dense weights in output-major order."""
 
     __slots__ = (
         "psq_w",
@@ -933,16 +759,13 @@ class EvalWeights:
     )
 
     def __init__(self) -> None:
-        # Defaults are the DEPLOYED leaf constants (architecture.json
-        # numeric_contract.leaf_transform_export_defaults); a versioned
-        # export may override them via RXF1 _meta only.
         self.scale_num = np.int64(SCALE_NUM)
         self.scale_shift = SCALE_SHIFT
         self.neural_bound = NEURAL_BOUND
 
     @classmethod
     def random(cls, seed: int, *, sparse: bool = False) -> EvalWeights:
-        """Deterministic bounded-random weights for qualification runs."""
+        """Deterministic bounded weights for testing."""
         rng = np.random.default_rng(seed)
         w = cls()
 
@@ -958,12 +781,7 @@ class EvalWeights:
         w.bias = i16(CHANNELS, BIAS_COEF_MAX)
         w.w1 = i8((HEAD_STACKS, L1_OUT, HEAD_IN), 127)
         w.w2 = i8((HEAD_STACKS, L2_OUT, L1_ACT), 127)
-        # The head's output layer is drawn small so the deployed
-        # leaf transform (raw*275 >> 8, clamp ±27951) lands in-band for a
-        # large fraction of random-weight positions.  Full-range w3/b3
-        # saturate the clamp on ~every position — ref-vs-opt scalar parity
-        # would then compare "both clamped" and could not detect a head
-        # divergence.  The accumulator lane keeps its full-range stress.
+        # Small output weights leave more scores unclipped during parity tests.
         w.w3 = i8((HEAD_STACKS, HEAD_OUT, SKIP), 8)
         w.b1 = rng.integers(-(1 << 20), 1 << 20, (HEAD_STACKS, L1_OUT), np.int32)
         w.b2 = rng.integers(-(1 << 20), 1 << 20, (HEAD_STACKS, L2_OUT), np.int32)
@@ -978,12 +796,8 @@ class EvalWeights:
 
     @classmethod
     def from_model(cls, model: dict) -> EvalWeights:
-        """EvalWeights from a ``model_io.read_model`` dict.
-
-        The packed model stores head matrices [in][out]; the runtime layout
-        is [out][in] — every head matrix is transposed here (including the
-        square-shaped w2, whose orientation is not self-evident).
-        """
+        """Transpose each RXF1 head, including the square second layer."""
+        validate_model(model)
         w = cls()
         w.psq_w = np.ascontiguousarray(model["psq"], dtype=np.int16)
         w.thr_w = np.ascontiguousarray(model["thr"], dtype=np.int8)
@@ -1001,26 +815,19 @@ class EvalWeights:
         w.scale_num = np.int64(meta.get("scale_num", w.scale_num))
         w.scale_shift = int(meta.get("scale_shift", w.scale_shift))
         w.neural_bound = int(meta.get("neural_bound", w.neural_bound))
-        w.check_bounds()
         return w
 
     def check_bounds(self) -> None:
-        assert np.abs(self.psq_w.astype(np.int32)).max() <= PSQ_COEF_MAX
-        assert np.abs(self.thr_w.astype(np.int32)).max() <= THREAT_COEF_MAX
-        assert np.abs(self.pp_w.astype(np.int32)).max() <= PP_COEF_MAX
-        assert np.abs(self.bias.astype(np.int32)).max() <= BIAS_COEF_MAX
-        for a in (self.w1, self.w2, self.w3):
-            assert a.dtype == np.int8
+        _features.validate_feature_tables(
+            _features.FeatureTables(self.bias, self.psq_w, self.thr_w, self.pp_w)
+        )
+        for head in (self.w1, self.w2, self.w3):
+            if head.dtype != np.int8:
+                raise TypeError("expected int8 head weights")
+            _features.check_abs_bound(head, 127, "head weights")
 
 
-# Accumulator application kernels (removals before additions, int16 safe)
-
-#
-# The accumulator lane is int32 scratch, not int16.  These kernels
-# are signature-pinned to ``int32[:]`` accumulators so a caller can NEVER
-# pass the int16 storage array: numba raises TypeError at dispatch instead
-# of silently wrapping past 32,767.  Callers own the int16 narrow, gated
-# on ``_acc_peak``/``_check_acc`` against the proven 30,048 bound.
+# Pin the scratch argument to int32. Only store int16 after checking the peak.
 _ACC_ROW_SIGS = [
     "void(int32[:], int8[:, :], int32[:], int64)",
     "void(int32[:], int16[:, :], int32[:], int64)",
@@ -1086,13 +893,7 @@ def _apply_ply(
     bucket,
     orient,
 ):
-    """Whole per-ply delta application as one kernel: resolve rows from the
-    recorded op lists, then removals before additions so every intermediate
-    state is a subset of a legal position.  Arithmetic runs on an int32
-    scratch (``tmp``): a corrupt dirty list (e.g. a duplicated removal) can
-    transiently leave the int16 domain, and the per-group ``peak`` lets the
-    caller enforce the proven bound BEFORE the int16 store — no silent wrap.
-    Returns (rows_touched, n_pp_max, n_thr_max, n_psq_rows, peak)."""
+    """Remove rows before adding replacements and check every group's peak in int32."""
     psq_add = np.empty(16, np.int32)
     psq_rem = np.empty(16, np.int32)
     thr_add = np.empty(THREAT_OP_CAP + 8, np.int32)
@@ -1102,9 +903,13 @@ def _apply_ply(
     na_s, nr_s = _psq_rows(pops, pn, persp, bucket, orient, psq_add, psq_rem)
     na_t, nr_t = _threat_rows(tops, tn, persp, orient, thr_add, thr_rem)
     na_p, nr_p = _pp_rows(pawnbb[0], pawnbb[1], pawnbb[2], pawnbb[3], persp, orient, pp_add, pp_rem)
-    tmp = np.empty(CHANNELS, np.int32)
-    for c in range(CHANNELS):
-        tmp[c] = acc[c]
+    if (
+        max(na_s, nr_s) > psq_add.size
+        or max(na_t, nr_t) > thr_add.size
+        or max(na_p, nr_p) > pp_add.size
+    ):
+        raise ValueError("feature delta buffer too small")
+    tmp = acc.astype(np.int32)
     _acc_sub_rows(tmp, psq_w, psq_rem, nr_s)
     peak = _acc_peak(tmp)
     _acc_sub_rows(tmp, thr_w, thr_rem, nr_t)
@@ -1136,7 +941,7 @@ class BoundViolation(AssertionError):
 
 
 def _check_acc(name: str, acc: np.ndarray) -> None:
-    peak = int(np.abs(acc.astype(np.int32)).max())
+    peak = max(-int(acc.min()), int(acc.max()))
     if peak > ACC_BOUND:
         raise BoundViolation(f"{name}: |acc| {peak} > {ACC_BOUND}")
 
@@ -1168,10 +973,7 @@ def _paired_transform_nb(acc_p, out):
 
 
 def _act32_ref(z: np.ndarray) -> np.ndarray:
-    """Canonical hidden activation (features._hidden_activation): the square
-    term is computed on the UNCLIPPED shifted affine (x = z>>6), then
-    clipped to [0,127] — not the square of the clipped value.  This is the
-    pinned SqrClippedReLU semantic: sign-blind, saturating for |x| >= 128."""
+    """Negative shifted values also contribute to the square branch."""
     x = z >> HIDDEN_SHIFT
     lin = np.clip(x, 0, HIDDEN_CLIP)
     sq = np.clip((x * x) >> SQUARE_SHIFT, 0, HIDDEN_CLIP)
@@ -1192,36 +994,24 @@ def head_ref(w: EvalWeights, x: np.ndarray, bucket: int, want_wdl: bool = False)
     return out if want_wdl else out[0]
 
 
+@njit(cache=True, inline="always")
+def _hidden_layer_nb(x, weights, bias, bucket, inputs, outputs):
+    activations = np.empty(2 * outputs, np.int32)
+    for o in range(outputs):
+        total = np.int64(bias[bucket, o])
+        for i in range(inputs):
+            total += np.int32(weights[bucket, o, i]) * x[i]
+        shifted = total >> HIDDEN_SHIFT
+        square = (shifted * shifted) >> SQUARE_SHIFT
+        activations[o] = min(max(shifted, 0), HIDDEN_CLIP)
+        activations[o + outputs] = min(square, HIDDEN_CLIP)
+    return activations
+
+
 @njit(cache=True)
 def _head_scalar_nb(x, w1, b1, w2, b2, w3, b3, bucket):
-    a1 = np.empty(L1_ACT, np.int32)
-    for o in range(L1_OUT):
-        s = b1[bucket, o]
-        for i in range(HEAD_IN):
-            s += np.int32(w1[bucket, o, i]) * x[i]
-        c = s >> HIDDEN_SHIFT
-        sq64 = (np.int64(c) * np.int64(c)) >> SQUARE_SHIFT
-        sq = np.int32(HIDDEN_CLIP if sq64 > HIDDEN_CLIP else sq64)
-        if c < 0:
-            c = 0
-        elif c > HIDDEN_CLIP:
-            c = HIDDEN_CLIP
-        a1[o] = c
-        a1[o + L1_OUT] = sq
-    a2 = np.empty(L2_ACT, np.int32)
-    for o in range(L2_OUT):
-        s = b2[bucket, o]
-        for i in range(L1_ACT):
-            s += np.int32(w2[bucket, o, i]) * a1[i]
-        c = s >> HIDDEN_SHIFT
-        sq64 = (np.int64(c) * np.int64(c)) >> SQUARE_SHIFT
-        sq = np.int32(HIDDEN_CLIP if sq64 > HIDDEN_CLIP else sq64)
-        if c < 0:
-            c = 0
-        elif c > HIDDEN_CLIP:
-            c = HIDDEN_CLIP
-        a2[o] = c
-        a2[o + L2_OUT] = sq
+    a1 = _hidden_layer_nb(x, w1, b1, bucket, HEAD_IN, L1_OUT)
+    a2 = _hidden_layer_nb(a1, w2, b2, bucket, L1_ACT, L2_OUT)
     s64 = np.int64(b3[bucket, 0])
     for i in range(SKIP):
         v = a1[i] if i < L1_ACT else a2[i - L1_ACT]
@@ -1231,34 +1021,8 @@ def _head_scalar_nb(x, w1, b1, w2, b2, w3, b3, bucket):
 
 @njit(cache=True)
 def _head_wdl_nb(x, w1, b1, w2, b2, w3, b3, bucket, out):
-    a1 = np.empty(L1_ACT, np.int32)
-    for o in range(L1_OUT):
-        s = b1[bucket, o]
-        for i in range(HEAD_IN):
-            s += np.int32(w1[bucket, o, i]) * x[i]
-        c = s >> HIDDEN_SHIFT
-        sq64 = (np.int64(c) * np.int64(c)) >> SQUARE_SHIFT
-        sq = np.int32(HIDDEN_CLIP if sq64 > HIDDEN_CLIP else sq64)
-        if c < 0:
-            c = 0
-        elif c > HIDDEN_CLIP:
-            c = HIDDEN_CLIP
-        a1[o] = c
-        a1[o + L1_OUT] = sq
-    a2 = np.empty(L2_ACT, np.int32)
-    for o in range(L2_OUT):
-        s = b2[bucket, o]
-        for i in range(L1_ACT):
-            s += np.int32(w2[bucket, o, i]) * a1[i]
-        c = s >> HIDDEN_SHIFT
-        sq64 = (np.int64(c) * np.int64(c)) >> SQUARE_SHIFT
-        sq = np.int32(HIDDEN_CLIP if sq64 > HIDDEN_CLIP else sq64)
-        if c < 0:
-            c = 0
-        elif c > HIDDEN_CLIP:
-            c = HIDDEN_CLIP
-        a2[o] = c
-        a2[o + L2_OUT] = sq
+    a1 = _hidden_layer_nb(x, w1, b1, bucket, HEAD_IN, L1_OUT)
+    a2 = _hidden_layer_nb(a1, w2, b2, bucket, L1_ACT, L2_OUT)
     for k in range(HEAD_OUT):
         s64 = np.int64(b3[bucket, k])
         for i in range(L1_ACT):
@@ -1276,20 +1040,9 @@ class AccumulatorOverflow(RuntimeError):
 
 
 class Stack:
-    """Lazy per-ply accumulator state with measured-cost update selection.
+    """Replay pending moves or refresh from the cache for the current king frame."""
 
-    push() records narrow per-move dirties (SF do_move ordering).  Wide state
-    is materialized only by materialize(): valid-ancestor delta replay,
-    king-bucket refresh-cache (Finny) differences, or full refresh, chosen by
-    measured cost.  A changed king-normalization frame (bucket or mirror of
-    that perspective's own king) forces refresh for that perspective only.
-    """
-
-    # Historical measured-cost policy, in ns; remeasure before retuning.
-    # One replay ply = one _apply_ply kernel: ~5.5us fixed + ~0.35us/row.
-    # Full refresh = ~20us cold; a Finny entry for the frame cuts it to ~7us
-    # (signature hit ~2us, piece-diff ~10us).  Replay therefore wins short
-    # spans; refresh wins once the span or a cold frame makes it cheaper.
+    # Historical timings in ns. Re-measure before retuning the replay threshold.
     COST_REPLAY_PLY_NS = 5_500.0
     COST_REPLAY_ROW_NS = 350.0
     COST_REFRESH_COLD_NS = 20_000.0
@@ -1355,30 +1108,35 @@ class Stack:
         self._sking = np.zeros(2, np.int64)
 
     def set_root(self, board: Board) -> None:
+        if board._occ_all.bit_count() > MAX_PIECES:
+            raise AccumulatorOverflow(f"position has more than {MAX_PIECES} pieces")
         self.depth = 0
         self.finny[0].clear()
         self.finny[1].clear()
         self.valid[0] = False
-        self._smb = np.asarray(board._sq, dtype=np.int8).copy()
-        self._sbb = np.asarray(board._bb, dtype=np.uint64).copy()
-        self._socc = np.asarray(board._occ, dtype=np.uint64).copy()
-        self._socc_all = np.uint64(board._occ_all)
-        self._sking[0] = board._king[0]
-        self._sking[1] = board._king[1]
+        self._sync_shadow(board)
         for p in (0, 1):
             self.frame[0, p] = _frame(board._king[p], p)
             self.refresh[0, p] = True
+
+    def _sync_shadow(self, board: Board) -> None:
+        self._smb[:] = board._sq
+        self._sbb[:] = board._bb
+        self._socc[:] = board._occ
+        self._socc_all = np.uint64(board._occ_all)
+        self._sking[:] = board._king
 
     def assert_shadow(self, board: Board) -> None:
         """Debug check: shadow state must mirror the real board."""
         assert np.array_equal(self._smb, np.asarray(board._sq, dtype=np.int8))
         assert np.array_equal(self._sbb, np.asarray(board._bb, dtype=np.uint64))
+        assert np.array_equal(self._socc, np.asarray(board._occ, dtype=np.uint64))
         assert self._socc_all == np.uint64(board._occ_all)
         assert int(self._sking[0]) == board._king[0]
         assert int(self._sking[1]) == board._king[1]
 
     def push(self, board: Board, move: int) -> None:
-        """Record narrow dirties for ``move``. Call BEFORE board.make()."""
+        """Record changed features before calling board.make()."""
         t0 = time.perf_counter_ns()
         frm, to, promo, flag, piece, captured = decode_move(move)
         us = board.side
@@ -1400,8 +1158,10 @@ class Stack:
         )
         self._socc_all = np.uint64(occ)
         if nt > self.threat_cap:
+            self._sync_shadow(board)
             raise AccumulatorOverflow(f"threat ops {nt} > {self.threat_cap}")
         if npo > self.pops.shape[1]:
+            self._sync_shadow(board)
             raise AccumulatorOverflow(f"psq ops {npo} > {self.pops.shape[1]}")
         self.tn[k] = nt
         self.pn[k] = npo
@@ -1420,6 +1180,8 @@ class Stack:
 
     def pop(self) -> None:
         k = self.depth
+        if k == 0:
+            raise IndexError("cannot pop the root position")
         if self.pn[k] > 0:
             self._socc_all = np.uint64(
                 _reverse_ops(
@@ -1431,14 +1193,9 @@ class Stack:
                     self.pn[k],
                 )
             )
-            for i in range(self.pn[k]):
-                if (
-                    self.pops[k, i, 0] >= 0
-                    and self.pops[k, i, 0] % 6 == KING
-                    and self.pops[k, i, 1] >= 0
-                ):
-                    pc = int(self.pops[k, i, 0])
-                    self._sking[pc // 6] = int(self.pops[k, i, 1])
+            for pc, frm, _ in self.pops[k, : self.pn[k]]:
+                if pc % 6 == KING and frm >= 0:
+                    self._sking[pc // 6] = frm
         self.depth -= 1
 
     def _diff_rows(self, k: int, p: int):
@@ -1504,12 +1261,7 @@ class Stack:
         )
 
     def _refresh(self, k: int, p: int, board: Board) -> None:
-        """Recompute perspective p at ply k through the king-bucket refresh
-        cache.  Relation rows are always enumerated fresh in the current
-        frame — a changed king-normalization frame invalidates every
-        relation index, so no relation cache survives it.  The cache only
-        carries the PSQ part (piece-local rows) plus the last full state for
-        exact piece-set hits."""
+        """Reuse an exact hit or update cached PSQ rows and rebuild relations."""
         mb, bb, occ = self._board_arrays(board)
         f = int(self.frame[k, p])
         orient = ((f & 1) * 7) ^ (56 * p)
@@ -1534,11 +1286,8 @@ class Stack:
             n_pp = _enum_pp(bb[0], bb[6], p, orient, self._pp_enum)
             if n_pp > MAX_ACTIVE_PP:
                 raise AccumulatorOverflow(f"active pawn pairs {n_pp} > {MAX_ACTIVE_PP}")
-            # Finny difference: keep the cached PSQ part, subtract rows for
-            # pieces that left and add rows for pieces that arrived, all in
-            # this frame's row space.
             old_bb = ent[1]
-            psq_part = ent[3].astype(np.int32).copy()
+            psq_part = ent[3].copy()
             psqt_part = ent[4].astype(np.int64)
             _check_acc(f"refresh finny-diff ply {k} persp {p} (cached part)", psq_part)
             n_changed = 0
@@ -1565,9 +1314,7 @@ class Stack:
                     n_changed += 1
             self.stat_refresh_cache_diff += 1
             self.stat_rows += n_changed + n_thr + n_pp
-            # Bound-checked int32 path: the cached part or the piece diff
-            # can leave the int16 domain on corrupt input; check before
-            # every narrow so no out-of-range value silently wraps.
+            self.stat_bytes += n_changed * 1024
             _check_acc(f"refresh finny-diff ply {k} persp {p} (psq part)", psq_part)
             fused = self._acc32
             fused[:] = psq_part
@@ -1575,8 +1322,8 @@ class Stack:
             _check_acc(f"refresh finny-diff ply {k} persp {p} (+thr)", fused)
             _acc_add_rows(fused, w.pp_w, self._pp_enum, n_pp)
             _check_acc(f"refresh finny-diff ply {k} persp {p} (+pp)", fused)
-            acc[:] = fused.astype(np.int16)
-            psqt[:] = psqt_part.astype(np.int32)
+            acc[:] = fused
+            psqt[:] = psqt_part
         else:
             self.stat_refresh_miss += 1
             psq_part = self._psq_part  # int32[512] scratch, stored in finny
@@ -1647,9 +1394,7 @@ class Stack:
         self.valid[n, p] = True
 
     def materialize(self, board: Board) -> tuple[np.ndarray, np.ndarray]:
-        """(acc int16[2,512], psqt int32[2,8]) for the current position.
-        The PSQT pair is per-perspective; callers combine it canonically as
-        psqt_b[s] + trunc((psqt[stm] - psqt[ntm])[s] / 2) (features.py)."""
+        """Return the current accumulator and PSQT sums for both perspectives."""
         t0 = time.perf_counter_ns()
         for p in (0, 1):
             self._ensure(p, board)
@@ -1682,7 +1427,7 @@ def _final_scalar(w: EvalWeights, dot: int, psqt_term: int) -> int:
 
 
 class Evaluator:
-    """Lazy incremental evaluator (the production path)."""
+    """Evaluate positions from the current stack of moves."""
 
     def __init__(
         self, w: EvalWeights, max_ply: int = STACK_PLY, *, check_bounds: bool = False
@@ -1713,12 +1458,12 @@ class Evaluator:
             x, self.w.w1, self.w.b1, self.w.w2, self.w.b2, self.w.w3, self.w.b3, bucket
         )
         st.stat_head_ns += time.perf_counter_ns() - t0
-        st.stat_bytes += 16 * 512 + 32 * 32 + 96 + 512 * 2
+        st.stat_bytes += SCALAR_DENSE_MACS + CHANNELS * 2 * 2
         st.stat_evals += 1
         return _final_scalar(self.w, dot, _psqt_term(self.w, psqt_pair, bucket, board.side))
 
     def evaluate_wdl(self, board: Board) -> np.ndarray:
-        """Auxiliary path: full 4-logit head. NOT on the scalar hot path."""
+        """Return the score followed by win, draw and loss logits."""
         acc2, psqt_pair = self.stack.materialize(board)
         x = self._x
         _paired_transform_nb(acc2[board.side], x[:HALF])
@@ -1742,36 +1487,37 @@ class Evaluator:
         return out
 
 
-# Fast full-refresh path (Numba) — used by the differential gates; an
-# independent pure-Python reference follows below.
-
-_ENUM_PSQ_BUF = np.empty(40, np.int32)
-_ENUM_THR_BUF = np.empty(MAX_ACTIVE_THREATS + 8, np.int32)
-_ENUM_PP_BUF = np.empty(160, np.int32)
+def _psq_buffer(board: Board) -> np.ndarray:
+    count = board._occ_all.bit_count()
+    if count > MAX_PIECES:
+        raise AccumulatorOverflow(f"active pieces {count} > {MAX_PIECES}")
+    return np.empty(MAX_PIECES, np.int32)
 
 
 def refresh_acc_nb(w: EvalWeights, board: Board, persp: int) -> np.ndarray:
-    """From-scratch accumulator via the Numba enumerators. Shares nothing
-    with the incremental stack."""
+    """Compute one perspective independently of the incremental stack."""
+    psq_buf = _psq_buffer(board)
+    thr_buf = np.empty(MAX_ACTIVE_THREATS, np.int32)
+    pp_buf = np.empty(MAX_ACTIVE_PP, np.int32)
     mb = np.asarray(board._sq, dtype=np.int8)
     bb = np.asarray(board._bb, dtype=np.uint64)
     occ = np.uint64(board._occ_all)
     f = _frame(board._king[persp], persp)
     orient = ((f & 1) * 7) ^ (56 * persp)
     bucket = f >> 1
-    n_psq = _enum_psq(mb, persp, bucket, orient, _ENUM_PSQ_BUF)
-    n_thr = _enum_threats(mb, bb, occ, persp, orient, _ENUM_THR_BUF)
+    n_psq = _enum_psq(mb, persp, bucket, orient, psq_buf)
+    n_thr = _enum_threats(mb, bb, occ, persp, orient, thr_buf)
     if n_thr > MAX_ACTIVE_THREATS:
         raise AccumulatorOverflow(f"active threats {n_thr} > {MAX_ACTIVE_THREATS}")
-    n_pp = _enum_pp(bb[0], bb[6], persp, orient, _ENUM_PP_BUF)
+    n_pp = _enum_pp(bb[0], bb[6], persp, orient, pp_buf)
     if n_pp > MAX_ACTIVE_PP:
         raise AccumulatorOverflow(f"active pawn pairs {n_pp} > {MAX_ACTIVE_PP}")
-    acc32 = w.bias.astype(np.int32).copy()
-    _acc_add_rows(acc32, w.psq_w, _ENUM_PSQ_BUF, n_psq)
+    acc32 = w.bias.astype(np.int32)
+    _acc_add_rows(acc32, w.psq_w, psq_buf, n_psq)
     _check_acc(f"refresh_nb persp {persp} (+psq)", acc32)
-    _acc_add_rows(acc32, w.thr_w, _ENUM_THR_BUF, n_thr)
+    _acc_add_rows(acc32, w.thr_w, thr_buf, n_thr)
     _check_acc(f"refresh_nb persp {persp} (+thr)", acc32)
-    _acc_add_rows(acc32, w.pp_w, _ENUM_PP_BUF, n_pp)
+    _acc_add_rows(acc32, w.pp_w, pp_buf, n_pp)
     _check_acc(f"refresh_nb persp {persp} (+pp)", acc32)
     return acc32.astype(np.int16)
 
@@ -1779,12 +1525,13 @@ def refresh_acc_nb(w: EvalWeights, board: Board, persp: int) -> np.ndarray:
 def psqt_nb(w: EvalWeights, board: Board) -> np.ndarray:
     """Per-perspective PSQT row sums, int32[2,8] (index = perspective)."""
     out = np.zeros((2, PSQT_BUCKETS), np.int32)
+    psq_buf = _psq_buffer(board)
+    mb = np.asarray(board._sq, dtype=np.int8)
     for persp in (0, 1):
-        mb = np.asarray(board._sq, dtype=np.int8)
         f = _frame(board._king[persp], persp)
         orient = ((f & 1) * 7) ^ (56 * persp)
-        n_psq = _enum_psq(mb, persp, f >> 1, orient, _ENUM_PSQ_BUF)
-        _psqt_add(out[persp], w.psqt_w, _ENUM_PSQ_BUF, n_psq)
+        n_psq = _enum_psq(mb, persp, f >> 1, orient, psq_buf)
+        _psqt_add(out[persp], w.psqt_w, psq_buf, n_psq)
     return out
 
 
@@ -1801,11 +1548,11 @@ def evaluate_fresh(w: EvalWeights, board: Board) -> int:
     return _final_scalar(w, int(dot), _psqt_term(w, psqt_nb(w, board), bucket, board.side))
 
 
-# Reference evaluator — independent NumPy path used for kernel parity gates.
+# Independent NumPy reference
 
 
 def refresh_acc_ref(w: EvalWeights, board: Board, persp: int) -> np.ndarray:
-    """Full-refresh accumulator via the pure-Python encoders."""
+    """Enumerate rows independently of the incremental kernels."""
     acc = np.zeros(CHANNELS, np.int64)
     acc += w.bias
     ksq = board._king[persp]
@@ -1881,7 +1628,7 @@ def psqt_ref(w: EvalWeights, board: Board) -> np.ndarray:
 
 
 def evaluate_ref(w: EvalWeights, board: Board) -> int:
-    """Scalar reference: full refresh + NumPy head. No WDL computed."""
+    """Evaluate a position with the reference scalar head."""
     accs = (refresh_acc_ref(w, board, WHITE), refresh_acc_ref(w, board, BLACK))
     stm, opp = board.side, board.side ^ 1
     x = np.empty(HEAD_IN, np.int64)

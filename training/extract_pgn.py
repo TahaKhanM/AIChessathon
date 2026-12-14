@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+from itertools import chain
 
 import chess
 import chess.pgn
@@ -17,7 +18,7 @@ from training.records import (
     make_source,
 )
 
-DECODER_REVISION = "training.extract_pgn@1/python-chess-1.11.2"
+DECODER_REVISION = "training.extract_pgn@2/python-chess-1.11.2"
 
 _OUTCOME_U = {"1-0": 1.0, "0-1": 0.0, "1/2-1/2": 0.5}
 _OUTCOME_WDL = {"1-0": [1.0, 0.0, 0.0], "0-1": [0.0, 0.0, 1.0], "1/2-1/2": [0.0, 1.0, 0.0]}
@@ -29,7 +30,10 @@ def _game_id(game: chess.pgn.Game, fallback: str) -> str:
         f"{h.get('Event', '?')}|{h.get('Date', '?')}|{h.get('Round', '?')}"
         f"|{h.get('White', '?')}-vs-{h.get('Black', '?')}"
     )
-    if base.count("?") == 5:
+    if all(
+        h.get(key, "?") in ("?", "????.??.??")
+        for key in ("Event", "Date", "Round", "White", "Black")
+    ):
         return fallback
     return base
 
@@ -48,14 +52,17 @@ def extract_pgn_bytes(
     records: list[dict] = []
     stream = io.StringIO(data.decode("utf-8", errors="replace"))
     n_games = 0
-    while True:
+    game_ids = set()
+    while max_games is None or n_games < max_games:
         game = chess.pgn.read_game(stream)
         if game is None:
             break
         n_games += 1
-        if max_games is not None and n_games > max_games:
-            break
-        gid = _game_id(game, f"{corpus}:game-{n_games}")
+        fallback = f"{corpus}:{object_sha256[:12]}:game-{n_games}"
+        gid = _game_id(game, fallback)
+        if gid in game_ids:
+            gid = fallback
+        game_ids.add(gid)
         vraw = game.headers.get("Variant", "Standard")
         vlow = vraw.lower()
         if vlow in ("standard", "normal", "chess", "", "from position"):
@@ -68,46 +75,34 @@ def extract_pgn_bytes(
                 "parse a non-standard game as orthodox"
             )
         try:
-            start = game.board()
+            board = game.board()
         except ValueError as exc:
             raise ValueError(f"{gid}: cannot build start board (Variant={vraw!r}): {exc}") from exc
-        # Unlabelled DFRC/FRC can slip in via a SetUp FEN: a colour that
-        # HOLDS castling rights while its king is off the home square
-        # cannot exist under orthodox rules.
-        if variant == "standard" and start.castling_rights:
-            cr = start.castling_rights
-            # a colour's rights bits live on its back rank (rook squares —
-            # a1/h1 for KQ, file letters for DFRC-style FENs)
-            for col, home, mask in (
-                (chess.WHITE, chess.E1, chess.BB_RANK_1),
-                (chess.BLACK, chess.E8, chess.BB_RANK_8),
-            ):
-                ksq = start.king(col)
-                if cr & mask and ksq is not None and ksq != home:
-                    raise ValueError(
-                        f"{gid}: castling rights with a non-home king — the "
-                        "start FEN is not orthodox chess (DFRC/FRC?), "
-                        "refusing to parse it as standard"
-                    )
+        # python-chess recognises Chess960 castling even without a Variant tag.
+        if variant == "standard" and board.has_chess960_castling_rights():
+            raise ValueError(f"{gid}: Chess960 castling rights in a standard game")
+        if not board.is_valid():
+            raise ValueError(f"{gid}: invalid starting position")
         if game.errors:
             raise ValueError(f"{gid}: incomplete PGN main line: {game.errors[0]}")
-        start_fen = start.fen()
+        start_fen = board.fen()
         result = game.headers.get("Result", "*")
+        if result != "*" and result not in _OUTCOME_U:
+            raise ValueError(f"{gid}: unknown result {result!r}")
         termination = game.headers.get("Termination")
         lineage = f"{corpus}:start:{hashlib.sha256(start_fen.encode()).hexdigest()[:12]}"
 
-        board = game.board()
+        unknown_prefix = board.ply() != 0
+        known = ["halfmove_clock", "fullmove_number"]
+        if not unknown_prefix:
+            known.append("history")
         prev_record_id: str | None = None
-        ply = 0
-        positions: list[tuple[chess.Board, str | None]] = [(board.copy(stack=False), None)]
-        for move in game.mainline_moves():
-            board.push(move)
-            positions.append((board.copy(stack=False), move.uci()))
-        for ply, (b, played_uci) in enumerate(positions):
+        for ply, move in enumerate(chain([None], game.mainline_moves())):
             if max_plies is not None and ply > max_plies:
                 break
+            if move is not None:
+                board.push(move)
             rec_id = f"{gid}#ply{ply}"
-            abs_ply = (b.fullmove_number - 1) * 2 + (0 if b.turn == chess.WHITE else 1)
             obs = make_observation(
                 kind="game_outcome",
                 perspective="white",
@@ -115,24 +110,24 @@ def extract_pgn_bytes(
                 bound_kind="none",
                 context_known=True,
                 expected_score=_OUTCOME_U.get(result),
-                wdl=_OUTCOME_WDL.get(result),
+                wdl=_OUTCOME_WDL[result].copy() if result != "*" else None,
                 termination=termination,
                 interrupted=result == "*",
                 right_censored=result == "*",
                 parent_record_id=prev_record_id,
-                action_uci=played_uci,
+                action_uci=move.uci() if move is not None else None,
             )
             rec = make_record(
                 record_id=rec_id,
                 position=make_position(
-                    fen4=canonical_board_key(b),
+                    fen4=canonical_board_key(board),
                     variant=variant,
-                    halfmove_clock=b.halfmove_clock,
-                    fullmove_number=b.fullmove_number,
-                    absolute_ply=abs_ply,
-                    history_complete=True,
-                    unknown_prefix=False,
-                    known_fields=["halfmove_clock", "fullmove_number", "history"],
+                    halfmove_clock=board.halfmove_clock,
+                    fullmove_number=board.fullmove_number,
+                    absolute_ply=board.ply(),
+                    history_complete=not unknown_prefix,
+                    unknown_prefix=unknown_prefix,
+                    known_fields=known.copy(),
                 ),
                 source=make_source(
                     corpus=corpus,

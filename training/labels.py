@@ -9,15 +9,19 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-# calibrations: cp -> u is per-teacher/per-calibration_id, versioned here.
+from training.records import validate_wdl
 
 
 @dataclass(frozen=True)
 class CpCalibration:
-    """sigmoid(cp / scale) mapping.  ``scale`` is in centipawns."""
+    """Map centipawns to the win expectation with sigmoid(cp / scale)."""
 
     name: str
     scale: float
+
+    def __post_init__(self) -> None:
+        if not 0 < self.scale < math.inf:
+            raise ValueError("calibration scale must be positive and finite")
 
     def u(self, cp: float) -> float:
         z = cp / self.scale
@@ -27,8 +31,6 @@ class CpCalibration:
         return exp_z / (1.0 + exp_z)
 
 
-# Default placeholder calibration for unversioned cp sources.  Real teachers
-# must register their own entry (teacher manifest resolves calibration_id).
 DEFAULT_CP_CALIBRATION = CpCalibration(name="default-sigmoid-400", scale=400.0)
 
 CALIBRATIONS: dict[str, CpCalibration] = {
@@ -36,8 +38,7 @@ CALIBRATIONS: dict[str, CpCalibration] = {
     # Historical sigmoid scales fitted to side-to-move outcomes.
     "datav2-gen": CpCalibration(name="datav2-gen", scale=275.06),
     "datav2-self": CpCalibration(name="datav2-self", scale=274.88),
-    # Floor-saturated: TB scores are near-decisive (±1400).  Not a
-    # collapsed fit — u is ~{0, 0.5, 1}, which is the correct target.
+    # Tablebase results are nearly decisive around ±1400 cp.
     "datav2-tb6": CpCalibration(name="datav2-tb6", scale=40.0),
 }
 
@@ -45,9 +46,6 @@ CALIBRATIONS: dict[str, CpCalibration] = {
 def register_calibration(cal: CpCalibration) -> None:
     CALIBRATIONS[cal.name] = cal
 
-
-# The relabeller uses 32002 for skipped records. Reject it at every public
-# decoding boundary: clipping would turn missing supervision into a win label.
 
 SENTINEL_SKIP = 32002
 
@@ -62,16 +60,9 @@ def is_sentinel_skip(score: float) -> bool:
 
 def _reject_sentinel(cp: float) -> None:
     if is_sentinel_skip(cp):
-        raise SentinelError(
-            f"score {SENTINEL_SKIP} is the relabeller skip sentinel, not an "
-            "evaluation; the record must be filtered before labelling"
-        )
+        raise SentinelError(f"filter the relabeller skip sentinel {SENTINEL_SKIP} before labelling")
 
 
-# Score-bearing field names — top-level and inside raw_payload.  A
-# sentinel value in ANY of them poisons the observation — the check runs
-# before score_kind dispatch so no kind/bound combination can slip it
-# past, and a malformed record spelling bounds top-level is caught too.
 _PAYLOAD_SCORE_KEYS = (
     "cp",
     "score_i16",
@@ -85,36 +76,18 @@ _PAYLOAD_SCORE_KEYS = (
 
 
 def _reject_obs_sentinel(obs: dict) -> None:
-    """Raise SentinelError when any score-bearing field carries 32002.
-
-    The sentinel reaches the resolver via ``obs["cp"]`` or via a
-    ``raw_payload`` score field.  A sentinel-marked observation carries
-    NO supervision, on every declared score_kind/bound_kind — this check
-    runs first, before the interrupted/censored early-return, because a
-    poisoned value is never "merely provenance".
-    """
-    for k in _PAYLOAD_SCORE_KEYS:
-        v = obs.get(k)
-        if isinstance(v, (int, float)):
-            _reject_sentinel(float(v))
-    pl = obs.get("raw_payload")
-    if isinstance(pl, dict):
-        for k in _PAYLOAD_SCORE_KEYS:
-            v = pl.get(k)
-            if isinstance(v, (int, float)):
-                _reject_sentinel(float(v))
+    """Reject skip markers even when a censored observation has no target."""
+    for source in (obs, obs.get("raw_payload")):
+        if isinstance(source, dict):
+            for key in _PAYLOAD_SCORE_KEYS:
+                if isinstance(value := source.get(key), (int, float)):
+                    _reject_sentinel(value)
 
 
 def _check_u_bound(v: float, field: str) -> float:
-    """u-space bounds are probabilities: an out-of-range value is producer
-    corruption (e.g. a raw score leaked into a u field), not a bound."""
-    v = float(v)
-    if not (0.0 <= v <= 1.0):
-        raise ValueError(
-            f"{field}={v} is outside [0,1] — a u-space bound must be a "
-            "probability; a raw score in a u field is producer corruption"
-        )
-    return v
+    if type(v) not in (int, float) or not 0.0 <= v <= 1.0:
+        raise ValueError(f"{field}={v!r} must be a probability in [0,1]")
+    return float(v)
 
 
 def cp_to_u(cp: float, calibration_id: str | None) -> float:
@@ -129,7 +102,8 @@ def cp_to_u(cp: float, calibration_id: str | None) -> float:
 
 
 def wdl_to_u(wdl: list[float]) -> float:
-    w, d, ls = wdl
+    validate_wdl(wdl)
+    w, d, _ = wdl
     return w + 0.5 * d
 
 
@@ -143,19 +117,13 @@ def child_wdl_to_parent(wdl: list[float]) -> list[float]:
 
 
 def mate_to_u(mate_plies: int) -> float:
-    """Decisive mate supervision in plies, side-to-move POV.
-
-    Positive = side to move mates.  Not arbitrarily clipped cp.
-    """
+    """A positive distance means the side to move delivers mate."""
     return 1.0 if mate_plies > 0 else 0.0
-
-
-# target extraction
 
 
 @dataclass
 class ValueTarget:
-    """One resolved supervision signal in record-stm u-space."""
+    """Point target or probability bounds for the side to move."""
 
     u: float | None = None  # point target
     u_lo: float | None = None  # one-sided lower bound
@@ -206,6 +174,8 @@ def resolve_observation(obs: dict, stm_is_white: bool) -> ValueTarget | None:
             wdl = list(obs["wdl"])
         if sk != "wdl" and obs.get("expected_score") is not None:
             u = _check_u_bound(obs["expected_score"], "expected_score")
+            if wdl is not None:
+                validate_wdl(wdl)
         elif wdl is not None:
             u = wdl_to_u(wdl)
         else:
@@ -221,6 +191,8 @@ def resolve_observation(obs: dict, stm_is_white: bool) -> ValueTarget | None:
             hi = u if bk == "upper" else None
         else:
             payload = obs.get("raw_payload") or {}
+            if not isinstance(payload, dict):
+                raise ValueError("interval payload must be an object")
             lo = payload.get("u_lo") if bk != "upper" else None
             hi = payload.get("u_hi") if bk != "lower" else None
             if sk == "interval" and lo is None and bk != "upper" and obs.get("cp") is not None:

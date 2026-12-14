@@ -17,40 +17,21 @@ from training.feature_spec import SPEC, FeatureSpec
 
 CLIP = np.clip
 
-# Mid-band of the deployed FT clip [0, 255]. Paired products are
-# floor(a*b / 512); both operands must sit well above ~23 or the product
-# is identically 0 and the head sees the zero vector. N(0, 4) bias plus
-# O(1) feature rows land acc ~ N(0, 15) — half clip to 0, the rest
-# multiply to < 512. This constant is the standard NNUE remedy.
+# Starting near the middle of [0, 255] keeps paired products above the
+# rounding floor of 512 without saturating either operand.
 FT_BIAS_INIT = 128.0
-
-# A persistent AdamW update should cross a rounding boundary in a few
-# steps. This is a scale heuristic, not a bound on an adaptive update.
-QAT_GRID_STEP = 1.0  # the fq integer grid cell
-QAT_STEPS_PER_CELL = 10.0  # coherent-gradient steps to cross one cell
-LR_QAT = QAT_GRID_STEP / QAT_STEPS_PER_CELL  # = 0.1
+LR_QAT = 0.1  # about ten coherent AdamW steps per integer grid cell
 
 
 def material_psqt_table(spec: FeatureSpec, pawn_cp: float = 100.0) -> np.ndarray:
-    """stm-relative 1/3/3/5/9 PSQT. Not published NNUE weights.
-
-    Deployed skip is bias + trunc((p0-p1)/2). +V on relcolour 0 and -V on
-    relcolour 1 makes that equal stm material. ``pawn_cp`` is the deployed
-    centipawn target for one extra pawn (``raw * cp_num >> cp_shift``).
-    """
-    pawn_raw = int(round((pawn_cp * (1 << spec.numeric.cp_shift)) / max(1, spec.numeric.cp_num)))
-    values = (pawn_raw, 3 * pawn_raw, 3 * pawn_raw, 5 * pawn_raw, 9 * pawn_raw, 0)
-    n_heads = spec.head.material_stacks
-    w = np.zeros((spec.psqt_rows, n_heads), np.float32)
-    for bucket in range(spec.king_buckets):
-        for rel in (0, 1):
-            sign = 1.0 if rel == 0 else -1.0
-            for pt, val in enumerate(values):
-                if val == 0:
-                    continue
-                base = ((bucket * 2 + rel) * 6 + pt) * 64
-                w[base : base + 64, :] = sign * val
-    return w
+    """Seed the PSQT skip with side-to-move material in raw score units."""
+    pawn_raw = round(pawn_cp * (1 << spec.numeric.cp_shift) / spec.numeric.cp_num)
+    values = pawn_raw * np.array([1, 3, 3, 5, 9, 0], dtype=np.float32)
+    # The skip adds half the difference between the two perspectives.
+    table = np.empty((spec.king_buckets, 2, 6, 64, spec.head.material_stacks), np.float32)
+    table[:, 0] = values[:, None, None]
+    table[:, 1] = -values[:, None, None]
+    return table.reshape(spec.psqt_rows, spec.head.material_stacks)
 
 
 def fq(w: np.ndarray, limit: int) -> np.ndarray:
@@ -64,15 +45,7 @@ def fq(w: np.ndarray, limit: int) -> np.ndarray:
 def default_params(
     spec: FeatureSpec, rng: np.random.Generator, factorized: bool = True
 ) -> dict[str, np.ndarray]:
-    """Random init whose fake-quant forward is live on real positions.
-
-    Feature rows stay N(0, 1): fake-quant from step 0 maps |w|<0.5 to 0,
-    so 1/sqrt(fan-in) scaling would zero the tables. Typical active counts
-    (≤32 PSQ, ~25-40 threats, ~30 pawn pairs per perspective) give an
-    accumulator std of ~15, which sits inside (0, 255) once the bias is
-    mid-band. Head stays N(0, 2). PSQT is the 1/3/3/5/9 material prior
-    (stream still consumes the old N(0, 2) draw so other tensors match).
-    """
+    """Use unit-scale feature weights so rounding leaves active rows."""
     del factorized  # tables are always allocated; fold is a forward switch
     C = spec.channels
     H = spec.head
@@ -96,7 +69,6 @@ def default_params(
         np.float32
     )
     p["b3"] = np.zeros((H.material_stacks, len(H.outputs)), np.float32)
-    _ = rng.normal(0, 2.0, (spec.psqt_rows, H.material_stacks))  # consume stream
     p["psqt_w"] = material_psqt_table(spec)
     p["psqt_b"] = np.zeros(H.material_stacks, np.float32)
     return p
@@ -117,6 +89,18 @@ class LossWeights:
     weight_decay: float = 0.0
     bound_softplus_beta: float = 1.0
     rank_temperature: float = 0.05
+
+    def coefficients(self, counts: dict[str, int]) -> dict[str, float]:
+        """Normalise each loss by the number of observed labels of that kind."""
+        weights = {
+            "value": self.value,
+            "bound": self.value,
+            "wdl": self.wdl,
+            "result": self.result,
+            "consistency": self.consistency,
+            "rank": self.rank,
+        }
+        return {key: weight / max(1, counts[key]) for key, weight in weights.items()}
 
 
 @dataclass
@@ -171,74 +155,41 @@ class F512Model:
         hc = spec.half_channels
         acc = np.zeros((n, 2, C), dtype=np.float32)
         acc += fq(self.params["ft_b"], spec.bias_limit).astype(np.float32)[None, None, :]
-        psqt = np.zeros(n, dtype=np.float64)
-        psqt += fq(self.params["psqt_b"], self.PARAM_LIMITS["psqt_b"])[batch.head]
+        if not n:
+            raise ValueError("empty training batch")
 
-        # flat per-space index arrays: per-record flat() concatenates both
-        # perspectives; segments are (i, pside) blocks in order.
-        row_index: dict[str, dict] = {}
-        psqt_rows_l, psqt_head_l, psqt_src_l, psqt_sign_l = [], [], [], []
-        for i, e in enumerate(batch.enc):
-            for key, space in (("psq", "psq"), ("thr", "threats"), ("pp", "pawn_pairs")):
-                rows_cat, fac_cat, seg = e.flat(space)
-                ri = row_index.setdefault(key, {"rows": [], "frows": [], "lens": []})
-                ri["rows"].append(rows_cat)
-                ri["frows"].append(fac_cat)
-                ri["lens"].append((seg[0], seg[1] - seg[0]))
-            if len(e.psq[0]) or len(e.psq[1]):
-                for p, sign in ((0, 1), (1, -1)):
-                    if len(e.psq[p]):
-                        psqt_rows_l.append(e.psq[p])
-                        psqt_head_l.append(np.full(len(e.psq[p]), batch.head[i], np.int64))
-                        psqt_src_l.append(np.full(len(e.psq[p]), i, np.int64))
-                        psqt_sign_l.append(np.full(len(e.psq[p]), sign, np.int64))
+        # Each pair of consecutive segments holds one board, side to move first.
         accf = acc.reshape(n * 2, C)
-        lim = {
-            "psq": self.PARAM_LIMITS["psq_w"],
-            "thr": self.PARAM_LIMITS["thr_w"],
-            "pp": self.PARAM_LIMITS["pp_w"],
-        }
-        for key, wk, fk in (
-            ("psq", "psq_w", "psq_fac"),
-            ("thr", "thr_w", "thr_fac"),
-            ("pp", "pp_w", "pp_fac"),
-        ):
-            ri = row_index[key]
-            rows_cat = np.concatenate(ri["rows"]) if ri["rows"] else np.zeros(0, np.int64)
-            fac_cat = np.concatenate(ri["frows"]) if ri["frows"] else np.zeros(0, np.int64)
-            seg_lens = np.asarray([x for lp in ri["lens"] for x in lp], np.int64)
-            seg_starts = np.zeros(n * 2, np.int64)
-            seg_starts[1:] = np.cumsum(seg_lens)[:-1]
-            src = np.repeat(np.arange(n * 2), seg_lens)
-            ri.update(rows=rows_cat, frows=fac_cat, src=src)
-            if len(rows_cat):
-                eff = fq(
-                    self.params[wk][rows_cat]
-                    + (self.params[fk][fac_cat] if self.factorized else 0),
-                    lim[key],
-                )
-                # segmented sum over (i,p) blocks; skip empty segments so
-                # reduceat boundaries stay valid
-                nonempty = seg_lens > 0
-                sums = np.add.reduceat(eff, seg_starts[nonempty])
-                accf[nonempty] += sums
-        row_index["psqt"] = {
-            "rows": np.concatenate(psqt_rows_l) if psqt_rows_l else np.zeros(0, np.int64),
-            "head": np.concatenate(psqt_head_l) if psqt_head_l else np.zeros(0, np.int64),
-            "src": np.concatenate(psqt_src_l) if psqt_src_l else np.zeros(0, np.int64),
-            "sign": np.concatenate(psqt_sign_l) if psqt_sign_l else np.zeros(0, np.int64),
-        }
-        rp0 = row_index["psqt"]
-        pair = np.zeros(n, dtype=np.float64)
-        if len(rp0["rows"]):
-            contrib = (
-                fq(self.params["psqt_w"][rp0["rows"]], self.PARAM_LIMITS["psqt_w"])[
-                    np.arange(len(rp0["rows"])), rp0["head"]
-                ].astype(np.float64)
-                * rp0["sign"]
+        row_index: dict[str, dict] = {}
+        for key, space in (("psq", "psq"), ("thr", "threats"), ("pp", "pawn_pairs")):
+            segments = [rows for e in batch.enc for rows in getattr(e, space)]
+            lengths = np.array([len(rows) for rows in segments], dtype=np.int64)
+            rows = np.concatenate(segments, dtype=np.int64)
+            factors = np.concatenate(
+                [ids for e in batch.enc for ids in getattr(e, space + "_fac")], dtype=np.int64
             )
-            np.add.at(pair, rp0["src"], contrib)
-        psqt = psqt + np.trunc(pair * 0.5)
+            src = np.repeat(np.arange(2 * n), lengths)
+            row_index[key] = {"rows": rows, "frows": factors, "src": src}
+            if len(rows):
+                wk = key + "_w"
+                weights = self.params[wk][rows]
+                if self.factorized:
+                    weights += self.params[key + "_fac"][factors]
+                effective = fq(weights, self.PARAM_LIMITS[wk])
+                # reduceat cannot represent empty segments.
+                nonempty = lengths > 0
+                starts = np.cumsum(lengths) - lengths
+                accf[nonempty] += np.add.reduceat(effective, starts[nonempty])
+
+        psq = row_index["psq"]
+        boards = psq["src"] // 2
+        signs = 1 - 2 * (psq["src"] % 2)
+        heads = batch.head[boards]
+        row_index["psqt"] = {"rows": psq["rows"], "head": heads, "src": boards, "sign": signs}
+        values = fq(self.params["psqt_w"][psq["rows"], heads], self.PARAM_LIMITS["psqt_w"])
+        pair = np.bincount(boards, weights=values * signs, minlength=n)
+        psqt = fq(self.params["psqt_b"], self.PARAM_LIMITS["psqt_b"])[batch.head]
+        psqt += np.trunc(pair * 0.5)
 
         # paired clipped-product activation
         x = acc[:, :, :hc]
@@ -248,11 +199,8 @@ class F512Model:
         act = np.floor(a * bb / (1 << spec.numeric.paired_product_shift))
         inp = np.concatenate([act[:, 0], act[:, 1]], axis=1)  # (n,512) stm first
 
-        # 8 material heads; process per-head groups.  Head math runs in
-        # float64: the deployed square term uses the UNCLIPPED shifted
-        # affine (x = z>>6, |x| can reach ~33M), so x*x needs more than the
-        # float32 mantissa to stay exact.  All values are integer-valued so
-        # float64 is exact for |v| < 2^53.
+        # Square the shifted affine before clipping. Its square can exceed
+        # float32 precision even though the final activation is at most 127.
         hs_ = 1 << spec.numeric.hidden_affine_shift
         sqs_ = 1 << spec.numeric.square_activation_shift
         out = np.zeros((n, 4), dtype=np.float64)
@@ -268,7 +216,7 @@ class F512Model:
             z1 = inp[idx].astype(np.float64) @ w1.T + b1
             x1 = np.floor(z1 / hs_)  # unclipped shifted affine
             c1 = CLIP(x1, 0, 127)
-            v1 = np.floor(x1 * x1 / sqs_)  # square of UNCLIPPED x
+            v1 = np.floor(x1 * x1 / sqs_)
             s1 = CLIP(v1, 0, 127)
             o1 = np.concatenate([c1, s1], axis=1)
             z2 = o1 @ w2.T + b2
@@ -282,11 +230,9 @@ class F512Model:
             if need_grad:
                 caches[h] = dict(
                     idx=idx,
-                    z1=z1,
                     x1=x1,
                     v1=v1,
                     o1=o1,
-                    z2=z2,
                     x2=x2,
                     v2=v2,
                     o=o,
@@ -295,7 +241,7 @@ class F512Model:
                     w3=w3,
                 )
         scalar = out[:, 0] + psqt
-        res = {
+        return {
             "scalar": scalar,
             "wdl_logits": out[:, 1:4],
             "acc": acc,
@@ -308,12 +254,11 @@ class F512Model:
             "x": x,
             "y": y,
         }
-        return res
 
     def losses(self, fwd: dict, batch: Batch, lw: LossWeights) -> tuple[float, dict]:
         """Weighted means over observed labels and their logit derivatives."""
-        if lw.bound_softplus_beta <= 0 or lw.rank_temperature <= 0:
-            raise ValueError("loss temperatures must be positive")
+        if not (0 < lw.bound_softplus_beta < math.inf and 0 < lw.rank_temperature < math.inf):
+            raise ValueError("loss temperatures must be positive and finite")
         n = len(batch.enc)
         scale = 2.0**-self.spec.numeric.scalar_u_log2_divisor
         z = fwd["scalar"] * scale
@@ -335,15 +280,7 @@ class F512Model:
             "consistency": sum(bool(row) for row in batch.wdl_targets),
             "rank": len(batch.rank_pairs),
         }
-        weights = {
-            "value": lw.value,
-            "bound": lw.value,
-            "wdl": lw.wdl,
-            "result": lw.result,
-            "consistency": lw.consistency,
-            "rank": lw.rank,
-        }
-        coeff = {key: weight / max(1, counts[key]) for key, weight in weights.items()}
+        coeff = lw.coefficients(counts)
         sums = dict.fromkeys(counts, 0.0)
         dz = np.zeros(n)
         dlogits = np.zeros((n, 3))
@@ -397,7 +334,7 @@ class F512Model:
             "term_counts": counts,
         }
 
-    def backward(self, fwd: dict, batch: Batch, grads: dict) -> dict[str, np.ndarray]:
+    def backward(self, fwd: dict, batch: Batch, grads: dict) -> dict:
         spec = self.spec
         n = len(batch.enc)
         hc = spec.half_channels
@@ -413,7 +350,7 @@ class F512Model:
 
         for h, c in fwd["caches"].items():
             idx = c["idx"]
-            do = dout[idx] @ fq(self.params["w3"][h], 127)
+            do = dout[idx] @ c["w3"]
             g["w3"][h] += dout[idx].T @ c["o"]
             g["b3"][h] += dout[idx].sum(0)
             do1 = do[:, : spec.head.first_activation_concat]
@@ -421,23 +358,20 @@ class F512Model:
             m1 = spec.head.first_affine_outputs
             m2 = spec.head.second_affine_outputs
             hs = 1 << spec.numeric.hidden_affine_shift
-            # Deployed activation:
-            #   x = floor(z/64);  lin = clip(x,0,127);
-            #   sq = clip(floor(x*x/128), 0,127) on the UNCLIPPED x.
-            # STE masks: lin active on 0<x<127; sq active on 0<v<127 where
-            # v=floor(x*x/128); linearized dsq/dx = x/64, dx/dz = 1/64.
+            # The square branch is active on either side of zero.
+            square_scale = 2.0 / (1 << spec.numeric.square_activation_shift)
             lin2m = (c["x2"] > 0) & (c["x2"] < 127)
             sq2m = (c["v2"] > 0) & (c["v2"] < 127)
-            dz2 = (do2[:, :m2] * lin2m + do2[:, m2:] * sq2m * (c["x2"] / 64.0)) / hs
+            dz2 = (do2[:, :m2] * lin2m + do2[:, m2:] * sq2m * (c["x2"] * square_scale)) / hs
             g["w2"][h] += dz2.T @ c["o1"]
             g["b2"][h] += dz2.sum(0)
-            do1 += dz2 @ fq(self.params["w2"][h], 127)
+            do1 += dz2 @ c["w2"]
             lin1m = (c["x1"] > 0) & (c["x1"] < 127)
             sq1m = (c["v1"] > 0) & (c["v1"] < 127)
-            dz1 = (do1[:, :m1] * lin1m + do1[:, m1:] * sq1m * (c["x1"] / 64.0)) / hs
+            dz1 = (do1[:, :m1] * lin1m + do1[:, m1:] * sq1m * (c["x1"] * square_scale)) / hs
             g["w1"][h] += dz1.T @ fwd["inp"][idx]
             g["b1"][h] += dz1.sum(0)
-            dinp[idx] = dz1 @ fq(self.params["w1"][h], 127)
+            dinp[idx] = dz1 @ c["w1"]
 
         # paired product -> accumulator
         dact = np.stack([dinp[:, :hc], dinp[:, hc:]], axis=1)  # (n,2,hc)
@@ -448,8 +382,6 @@ class F512Model:
         dacc = np.concatenate([dx, dy], axis=2).reshape(n * 2, spec.channels)
 
         g["ft_b"] += dacc.sum(axis=0)
-        # scatter into table rows: per-element grads -> sort -> reduceat over
-        # equal-row runs (fast segmented collect, no atomics)
         ri = fwd["row_index"]
         for key, wk, fk in (
             ("psq", "psq_w", "psq_fac"),
@@ -524,6 +456,6 @@ class F512Model:
 class TrainConfig:
     epochs: int = 40
     batch_size: int = 256
-    lr: float = LR_QAT  # derived from the fq grid step (see above)
+    lr: float = LR_QAT
     seed: int = 0
     loss_weights: LossWeights = field(default_factory=LossWeights)

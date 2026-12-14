@@ -1,45 +1,15 @@
-"""Packed move/static/score transposition table with context rules.
+"""Packed transposition table with four 16-byte entries per cache line.
 
-1. **Geometric identity** — the Zobrist key (pieces, turn, castling, relevant
-   EP). It selects the cluster and matches the 32-bit tag.
-2. **Value context** — halfmove counter, remaining absolute horizon, model and
-   utility version. Score *cutoffs* are gated on the value context; a legal
-   move hint remains usable even when the score is not.
-3. **Repetition context** — a coarse band of the position's known
-   repetition count plus the unknown-prefix flag. Entries stored under a
-   different repetition context may carry draw-flavoured scores, so score
-   cutoffs require the band to match; move hints never consult it.
-
-Heuristics for accepting a cached score
-
-- ``RULE50_CUTOFF_MAX``: when the *current* halfmove clock is at or above this
-  value, no stored score produces a cutoff — the subtree that produced it may
-  have priced fifty-move draws differently. Stored entries written *at* high
-  halfmove are likewise ineligible for cutoff under a low current halfmove.
-- ``HORIZON_SLACK``: a stored score is horizon-safe iff the storing subtree
-  could not have seen the 600-ply cap (``entry.horizon > entry.depth +
-  HORIZON_SLACK``) *and* crediting it now cannot reach the cap either
-  (``current horizon > entry.depth + HORIZON_SLACK``). Otherwise only an
-  exact horizon-band match qualifies the score.
-- ``rep_band`` is ``min(3, repetition_count)`` at the storing node; score
-  cutoffs require equality, and the ``unknown_prefix`` flag must match.
-- The ``eval`` slot stores the RAW neural/static evaluation only. Online
-  correction is applied by the consumer; a corrected score is never stored as
-  the immutable raw value.
-
-``StrictTable`` is the audit oracle: a dict keyed by the *complete* score
-identity (geometric key, exact halfmove, exact remaining horizon, model and
-utility version, unknown-prefix flag and a fingerprint of the full known
-reversible history). ``audit`` compares production reuse against it on
-counterfactual histories and near-draw states.
-
-Entry layout — 16 bytes, 4 entries per 64-byte cluster:
+A matching Zobrist tag provides a move hint. Raw evaluations also require
+matching model and utility versions. A cutoff needs compatible repetition
+history and room before the draw limits. StrictTable keeps the exact history
+for comparisons against these heuristics.
 
 word0 ``[0:32)`` key tag  ``[32:47)`` move15  ``[47:55)`` depth8
       ``[55:57)`` bound2  ``[57:63)`` age6
 word1 ``[0:16)`` score16  ``[16:32)`` eval16  ``[32:39)`` halfmove7
       ``[39:44)`` horizon-band5  ``[44:52)`` model8  ``[52:56)`` util4
-      ``[56:58)`` rep-band2  ``[58)`` unknown-prefix1
+      ``[56:58)`` rep-band2  ``[58]`` unknown-prefix1  ``[60:64)`` tag echo
 """
 
 from __future__ import annotations
@@ -57,7 +27,6 @@ CLUSTER = 4
 DEFAULT_MIB = 128
 SWEEP_MIB = (64, 128, 256, 512)
 
-# Declared heuristic constants (see module docstring).
 RULE50_CUTOFF_MAX = 90
 HORIZON_SLACK = 96
 HORIZON_BAND = 20
@@ -67,13 +36,8 @@ MASK64 = 0xFFFFFFFFFFFFFFFF
 
 
 def _s64(x: int) -> int:
-    """Python int -> signed int64 for numpy assignment (np.uint64() of a
-    value >= 2**63 raises OverflowError; int64 storage avoids it)."""
+    """Preserve all 64 bits when assigning an unsigned word to an int64 array."""
     return x - 0x10000000000000000 if x >> 63 else x
-
-
-def _u64(x: int) -> int:
-    return x & MASK64
 
 
 def score_to_tt(score: int, ply: int, mate_min: int = MATE_IN_MAX) -> int:
@@ -168,28 +132,19 @@ class ValueContext:
         e_rep: int,
         e_unknown: int,
     ) -> bool:
-        """Production heuristic gate for reusing a stored *score*.
-
-        Move hints are never gated by this; only cutoffs/exact returns are.
-        """
+        """Check whether a cached score can cut off this search."""
         if e_model != (self.model & 0xFF) or e_util != (self.util & 0xF):
             return False
         if e_unknown != (1 if self.unknown else 0):
             return False
         if e_rep != rep_band(self.rep):
             return False
-        # rule50 / fifty-move proximity
         if self.halfmove >= RULE50_CUTOFF_MAX or e_halfmove >= RULE50_CUTOFF_MAX:
             return False
-        # 600-ply-cap proximity. ``e_horizon`` is a band (lower bound =
-        # e_horizon * HORIZON_BAND plies); the stored subtree provably could
-        # not see the cap only when that lower bound exceeds depth + slack.
+        # Near the ply cap, require matching horizon bands.
         stored_safe = e_horizon * HORIZON_BAND > e_depth + HORIZON_SLACK
         current_safe = self.horizon > e_depth + HORIZON_SLACK
-        if not (stored_safe and current_safe):
-            if horizon_band(self.horizon) != e_horizon:
-                return False
-        return True
+        return (stored_safe and current_safe) or horizon_band(self.horizon) == e_horizon
 
 
 def _pack(
@@ -216,9 +171,7 @@ def _pack(
     w1 |= (rep_band(ctx.rep) & 3) << 56
     if ctx.unknown:
         w1 |= 1 << 58
-    # Top 4 bits of w1 echo the top 4 key bits: a store writes payload (w1)
-    # before meta (w0), so a torn pair fails this tag check instead of
-    # pairing new data with a stale bound.
+    # The tag echo rejects mismatched payloads when the high key bits differ.
     w1 |= (key >> 60) << 60
     return w0, w1
 
@@ -283,6 +236,7 @@ class TranspositionTable:
     def probe_into(self, out: Probe, key: int, ply: int, ctx: ValueContext | None = None) -> Probe:
         """Fill ``out`` with the probe result (no allocation in the hot loop)."""
         out.hit = False
+        out.score = 0
         out.move16 = 0
         out.raw_eval = -INF
         out.depth = 0
@@ -316,9 +270,7 @@ class TranspositionTable:
                 out.cutoff_ok = ctx.score_cutoff_ok(
                     e_half, e_hband, depth, e_model, e_util, e_rep, e_unk
                 )
-                # Raw-eval reuse is model-identity only — a raw eval is the
-                # immutable network output for this position; halfmove /
-                # horizon / repetition context cannot change it.
+                # The raw evaluation is independent of the draw counters.
                 out.eval_ok = e_model == (ctx.model & 0xFF) and e_util == (ctx.util & 0xF)
             return out
         return out
@@ -338,11 +290,7 @@ class TranspositionTable:
         ctx: ValueContext,
         ply: int,
     ) -> None:
-        """Store under geometric key; mate scores normalized by ``ply``.
-
-        ``raw_eval`` is the RAW static/neural evaluation — callers must never
-        pass an online-corrected score into this slot.
-        """
+        """Store the uncorrected static evaluation and a ply-normalized score."""
         score = score_to_tt(score, ply)
         if score > 32767:
             score = 32767
@@ -352,8 +300,7 @@ class TranspositionTable:
             raw_eval = 32767
         elif raw_eval < -32768:
             raw_eval = -32768
-        if depth < 0:
-            depth = 0
+        depth = min(255, max(0, depth))
         key &= MASK64
         idx = key & self.mask
         tag = (key >> 32) & 0xFFFFFFFF
@@ -371,14 +318,8 @@ class TranspositionTable:
                 omove, _s, _e, odepth, obound, oage = _unpack(w0, int(cluster[slot, 1]) & MASK64)
                 if move16 == 0:
                     move16 = omove  # never lose a stored hint for the same key
-                # Deliberate same-key policy (mirrored in kernels/tthist.py):
-                # worth = depth (+2 when EXACT) with each generation of age
-                # costing 4 plies — the same scale cross-key eviction uses
-                # below. Replace only on a strict win; a tie replaces iff the
-                # new entry is not shallower. A deeper EXACT therefore
-                # survives a shallower same-key entry of ANY bound, a
-                # same-depth-or-deeper EXACT always supersedes a bound, and
-                # staleness erodes the incumbent 4 plies per generation.
+                # Match kernels/tthist.py. Exact scores earn two plies,
+                # each generation costs four and depth breaks ties.
                 q_new = depth + (2 if bound == BOUND_EXACT else 0)
                 q_old = (
                     odepth
@@ -396,8 +337,6 @@ class TranspositionTable:
         w0, w1 = _pack(key, move16, score, raw_eval, depth, bound, self.age, ctx)
         if int(cluster[target, 0]) != 0:
             self.replaces += 1
-        # Payload before meta: a pair torn between the writes fails the
-        # tag_hi check at probe time instead of yielding a half-new entry.
         cluster[target, 1] = _s64(w1)
         cluster[target, 0] = _s64(w0)
         self.writes += 1
@@ -414,11 +353,7 @@ class TranspositionTable:
         return used * 1000 // (n * CLUSTER)
 
     def audit_entries(self):
-        """Yield (key_tag, move16, score, raw_eval, depth, bound, age, ctx_tuple).
-
-        Debug/audit iterator over every occupied entry — gate tooling scans
-        this to assert no entry was corrupted by an aborted search.
-        """
+        """Yield the tag, move, scores, depth, bound, age and context for each entry."""
         for c in range(self.n_clusters):
             for slot in range(CLUSTER):
                 w0 = int(self.clusters[c, slot, 0]) & MASK64
@@ -440,15 +375,7 @@ class TranspositionTable:
 
 
 class StrictTable:
-    """Audit oracle: score identity = COMPLETE known history + exact counters.
-
-    A hit is returned only when every component of the score identity matches:
-    geometric key, exact halfmove, exact remaining horizon, model/utility
-    version, unknown-prefix flag and a fingerprint of the whole known
-    reversible key sequence. Production reuse is compared against this on
-    counterfactual histories; any production cutoff on an entry the strict
-    table does not confirm is a declared-heuristic event, not a silent reuse.
-    """
+    """Reference cache keyed by exact counters and the full reversible history."""
 
     def __init__(self) -> None:
         self.map: dict[tuple, tuple] = {}
@@ -464,7 +391,6 @@ class StrictTable:
         reversible_keys: tuple[int, ...],
         rep_count: int,
     ) -> tuple:
-        fp = hash(reversible_keys) & 0xFFFFFFFFFFFFFFFF
         return (
             key,
             halfmove,
@@ -473,7 +399,7 @@ class StrictTable:
             utility_version,
             unknown_prefix,
             rep_count,
-            fp,
+            reversible_keys,
         )
 
     def store(

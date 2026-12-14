@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 ARCHITECTURE_JSON = Path(__file__).with_name("architecture.json")
 SCHEMA_VERSION = "rx-final-2"
@@ -51,14 +51,12 @@ class NumericContract:
     square_activation_shift: int
     accumulator_dtype: str
     accumulator_proven_abs_bound: int
-    # Exported scalar->score transform.  Versioned inside the export header;
-    # scalar is a signed rescale-domain integer.  u = sigmoid(scalar / 2^p)
-    # is the *training* coordinate; the deployed cp transform is
-    # cp = clamp(scalar * cp_num >> cp_shift, -score_bound, +score_bound).
+    # Training uses sigmoid(scalar / 2**p). Search rescales the raw score
+    # to centipawns and clips it below the first mate score.
     scalar_u_log2_divisor: int
     cp_num: int
     cp_shift: int
-    score_bound: int  # strictly inside the mate band
+    score_bound: int
     mate_band_start: int
 
 
@@ -124,8 +122,7 @@ def load_spec() -> FeatureSpec:
         coefficient_abs_limit=int(f["psq"]["coefficient_abs_limit"]),
         storage_bits=int(f["psq"]["lossless_storage_bits"]),
         max_active_bound=32,  # one per on-board piece incl. kings
-        # factorizer: same piece-square identity with bucket conditioning and
-        # king-side mirror removed -> 2 relcolours * 6 pt * 64 sq
+        # Drop the bucket but retain the normalised piece and square.
         factorizer_rows=2 * 6 * 64,
     )
     threats = RowSpace(
@@ -135,8 +132,7 @@ def load_spec() -> FeatureSpec:
         coefficient_abs_limit=int(f["threats"]["coefficient_abs_limit"]),
         storage_bits=int(f["threats"]["lossless_storage_bits"]),
         max_active_bound=int(f["threats"]["max_active_bound"]),
-        # factorizer: identity-orientation index (perspective flip and
-        # king-side mirror collapsed); same table space.
+        # Reflected attacks share the lowest valid row ID.
         factorizer_rows=int(f["threats"]["rows"]),
     )
     pawn_pairs = RowSpace(
@@ -146,8 +142,7 @@ def load_spec() -> FeatureSpec:
         coefficient_abs_limit=int(f["pawn_pairs"]["coefficient_abs_limit"]),
         storage_bits=int(f["pawn_pairs"]["lossless_storage_bits"]),
         max_active_bound=int(f["pawn_pairs"]["max_active_bound"]),
-        # factorizer: unordered physical square pair with relcolour removed.
-        factorizer_rows=372,  # verified by encoder construction
+        factorizer_rows=372,  # unordered square pairs, ignoring colour
     )
     head = HeadSpec(
         material_stacks=int(h["material_stacks"]),
@@ -207,15 +202,14 @@ def load_spec() -> FeatureSpec:
 
 
 def sanity_check(spec: FeatureSpec) -> None:
-    """Assertions the schema itself must satisfy before anyone consumes it."""
+    """Check dimensions, accumulator bounds and packed table sizes."""
     assert spec.channels == 512 and spec.half_channels == 256
     assert len(spec.king_bucket_map) == 8 and all(len(r) == 8 for r in spec.king_bucket_map)
     assert spec.king_buckets == 12
-    # 12 buckets * 2 relcolour * 6 piece types * 64 squares
+    assert all(0 <= bucket < spec.king_buckets for row in spec.king_bucket_map for bucket in row)
     assert spec.psq.rows == spec.king_buckets * 2 * 6 * 64 == 9216
     assert spec.threats.rows == 59808
     assert spec.pawn_pairs.rows == 1488
-    # accumulator safety bound
     bound = (
         spec.psq.max_active_bound * spec.psq.coefficient_abs_limit
         + spec.threats.max_active_bound * spec.threats.coefficient_abs_limit
@@ -227,7 +221,6 @@ def sanity_check(spec: FeatureSpec) -> None:
         spec.head.first_activation_concat + spec.head.second_activation_concat
         == spec.head.skip_concat_outputs
     )
-    # packed byte accounting must equal the serialization contract
     packed = (
         (spec.psq.rows * spec.channels * spec.psq.storage_bits + 7) // 8
         + (spec.threats.rows * spec.channels * spec.threats.storage_bits + 7) // 8

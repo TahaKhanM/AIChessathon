@@ -1,13 +1,10 @@
-"""Bitboards, mailbox, move encoding and reversible state.
-
-Differential legal-move tests and make/unmake snapshots validate the board
-against python-chess. The reference representation exposes parallel NumPy
-views for compiled kernels."""
+"""Mailbox, bitboards and reversible moves with incremental Zobrist keys."""
 
 from __future__ import annotations
 
 from typing import NamedTuple
 
+import chess
 import numpy as np
 
 BB_COUNT = 12
@@ -49,6 +46,9 @@ _CASTLE_CLEAR[56] = 15 & ~BQC
 _CASTLE_CLEAR[60] = 15 & ~(BKC | BQC)
 _CASTLE_CLEAR[63] = 15 & ~BKC
 CASTLE_CLEAR = tuple(_CASTLE_CLEAR)
+
+# King destination maps to (rook, source, destination) for both make and undo.
+_CASTLE_ROOK = {6: (WR, 7, 5), 2: (WR, 0, 3), 62: (BR, 63, 61), 58: (BR, 56, 59)}
 
 _STEP = [[-1] * 64 for _ in range(19)]
 
@@ -108,6 +108,8 @@ def encode_move(frm: int, to: int, promo: int, flag: int, piece: int, captured: 
 
 
 def decode_move(move: int) -> tuple[int, int, int, int, int, int]:
+    # NumPy move buffers must not narrow subsequent bitboard arithmetic.
+    move = int(move)
     frm = move & 63
     to = (move >> 6) & 63
     promo = (move >> 12) & 7
@@ -177,9 +179,7 @@ def _build_leaper_attacks() -> tuple[tuple[int, ...], tuple[int, ...]]:
         for d in knight_d:
             to = sq + d
             if 0 <= to <= 63 and abs((to & 7) - f) <= 2 and abs((to >> 3) - r) <= 2:
-                nf = to & 7
-                if abs(nf - f) in (1, 2):
-                    na |= 1 << to
+                na |= 1 << to
         for d in king_d:
             to = _STEP[d + 9][sq]
             if to >= 0:
@@ -189,9 +189,7 @@ def _build_leaper_attacks() -> tuple[tuple[int, ...], tuple[int, ...]]:
     return tuple(knight), tuple(king)
 
 
-_KNIGHT_ATK, _KING_ATK = _build_leaper_attacks()
-KNIGHT_ATK = _KNIGHT_ATK
-KING_ATK = _KING_ATK
+KNIGHT_ATK, KING_ATK = _build_leaper_attacks()
 
 
 def _pawn_attacks() -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -275,54 +273,30 @@ class Board:
 
     @classmethod
     def from_fen(cls, fen: str) -> Board:
+        return cls.from_chess(chess.Board(fen))
+
+    @classmethod
+    def from_chess(cls, position: chess.Board) -> Board:
+        """Copy a standard position. Adapters validate live games before conversion."""
         board = cls()
-        parts = fen.split()
-        placement = parts[0]
-        rank, file = 7, 0
-        for ch in placement:
-            if ch == "/":
-                rank -= 1
-                file = 0
-                continue
-            if ch.isdigit():
-                file += int(ch)
-                continue
-            piece = CHAR_TO_PIECE[ch]
-            sq = rank * 8 + file
+        for sq, token in position.piece_map().items():
+            piece = CHAR_TO_PIECE[token.symbol()]
             board._place(sq, piece)
             if piece % 6 == KING:
                 board._king[piece // 6] = sq
-            file += 1
-        board.side = WHITE if parts[1] == "w" else BLACK
-        castle = 0
-        if len(parts) > 2 and parts[2] != "-":
-            if "K" in parts[2]:
-                castle |= WKC
-            if "Q" in parts[2]:
-                castle |= WQC
-            if "k" in parts[2]:
-                castle |= BKC
-            if "q" in parts[2]:
-                castle |= BQC
-        if board._sq[4] != WK:
-            castle &= ~(WKC | WQC)
-        if board._sq[7] != WR:
-            castle &= ~WKC
-        if board._sq[0] != WR:
-            castle &= ~WQC
-        if board._sq[60] != BK:
-            castle &= ~(BKC | BQC)
-        if board._sq[63] != BR:
-            castle &= ~BKC
-        if board._sq[56] != BR:
-            castle &= ~BQC
-        board.castling = castle
-        board.ep_square = -1
-        if len(parts) > 3 and parts[3] != "-":
-            board.ep_square = NAME_TO_SQUARE[parts[3]]
-        board.halfmove = int(parts[4]) if len(parts) > 4 else 0
-        board.fullmove = int(parts[5]) if len(parts) > 5 else 1
-        board._abs_ply = 2 * (board.fullmove - 1) + (board.side == BLACK)
+        board.side = WHITE if position.turn else BLACK
+        rights = position.clean_castling_rights()
+        for rook, right in ((chess.H1, WKC), (chess.A1, WQC), (chess.H8, BKC), (chess.A8, BQC)):
+            if rights & (1 << rook):
+                board.castling |= right
+        # A phantom target would make undo restore a pawn that never existed.
+        if position.ep_square is not None and not (
+            position.status() & chess.STATUS_INVALID_EP_SQUARE
+        ):
+            board.ep_square = position.ep_square
+        board.halfmove = position.halfmove_clock
+        board.fullmove = position.fullmove_number
+        board._abs_ply = position.ply()
         board._ep_key = board._relevant_ep_key()
         board.key = board.compute_key()
         return board
@@ -450,22 +424,10 @@ class Board:
             self._place(to, dest)
             key ^= Z_PIECE[dest][to]
             if flag == FLAG_CASTLE:
-                if to == 6:
-                    self._remove(7, WR)
-                    self._place(5, WR)
-                    key ^= Z_PIECE[WR][7] ^ Z_PIECE[WR][5]
-                elif to == 2:
-                    self._remove(0, WR)
-                    self._place(3, WR)
-                    key ^= Z_PIECE[WR][0] ^ Z_PIECE[WR][3]
-                elif to == 62:
-                    self._remove(63, BR)
-                    self._place(61, BR)
-                    key ^= Z_PIECE[BR][63] ^ Z_PIECE[BR][61]
-                else:
-                    self._remove(56, BR)
-                    self._place(59, BR)
-                    key ^= Z_PIECE[BR][56] ^ Z_PIECE[BR][59]
+                rook, src, dst = _CASTLE_ROOK[to]
+                self._remove(src, rook)
+                self._place(dst, rook)
+                key ^= Z_PIECE[rook][src] ^ Z_PIECE[rook][dst]
             if piece % 6 == KING:
                 self._king[us] = to
             self.castling &= CASTLE_CLEAR[frm]
@@ -488,6 +450,8 @@ class Board:
         self.key = (key ^ self._ep_key) & MASK64
 
     def unmake(self) -> None:
+        if self._un == 0:
+            raise RuntimeError("unmake on an empty board stack")
         u = self._un - 1
         self._un = u
         move = self._u_move[u]
@@ -515,18 +479,9 @@ class Board:
         elif captured != 15:
             self._place(to, captured)
         if flag == FLAG_CASTLE:
-            if to == 6:
-                self._remove(5, WR)
-                self._place(7, WR)
-            elif to == 2:
-                self._remove(3, WR)
-                self._place(0, WR)
-            elif to == 62:
-                self._remove(61, BR)
-                self._place(63, BR)
-            else:
-                self._remove(59, BR)
-                self._place(56, BR)
+            rook, src, dst = _CASTLE_ROOK[to]
+            self._remove(dst, rook)
+            self._place(src, rook)
 
     def make_null(self) -> None:
         self.make(encode_move(0, 0, 0, FLAG_NULL, 0, 15))

@@ -94,8 +94,11 @@ class Deadline:
     ) -> Deadline:
         """Deadline ``ms`` from now minus the unwind/validation margin."""
         clock = now or time.monotonic_ns
-        hard = clock() + max(0, int(ms * 1_000_000) - margin_ns)
-        return cls(hard, node_limit, now=now)
+        hard = hard_deadline_ns(int(ms * 1_000_000), now=clock, unwind_margin_ns=margin_ns)
+        deadline = cls(hard, node_limit, now=clock)
+        # A synthetic clock can start at zero, the sentinel for unlimited time.
+        deadline.stop = hard == 0
+        return deadline
 
     def poll(self) -> bool:
         """Return True once the search must stop. Called once per node."""
@@ -108,8 +111,8 @@ class Deadline:
             return True
         if n & self.check_mask:
             return False
-        self.clock_reads += 1
         if self.hard_ns:
+            self.clock_reads += 1
             t = self._now()
             if t >= self.hard_ns:
                 self.stop = True
@@ -146,13 +149,14 @@ class TimeAllocator:
     ) -> Allocation:
         usable = max(0.0, time_left_ms - self.reserve_ms - overhead_ms)
         moves = self.estimated_moves_to_go(abs_ply)
-        base = usable / moves + increment_ms * self.increment_factor
+        base = usable / moves + max(0, increment_ms) * self.increment_factor
         soft = max(self.min_soft_ms, base * self.soft_fraction)
         hard = min(base * self.hard_multiplier, usable * self.hard_time_fraction)
         hard = min(usable, max(hard, soft * 1.5))
         if time_left_ms < self.panic_ms:
-            soft = min(soft, 0.45 * increment_ms)
-            hard = min(hard, usable * 0.35)
+            if increment_ms > 0:
+                soft = min(soft, 0.45 * increment_ms)
+            hard = min(hard, usable * self.hard_time_fraction)
         return Allocation(int(min(soft, hard) * 1e6), int(hard * 1e6), self.reserve_ms, moves)
 
 
@@ -252,7 +256,7 @@ class SoftScaler(IterationScaler):
 
 def measure_unwind_ns(unwind_once: Callable[[], None], reps: int = 64) -> int:
     """Return the longest observed unwind time after one warm-up call."""
-    unwind_once()  # warm
+    unwind_once()
     worst = 0
     for _ in range(reps):
         t0 = time.monotonic_ns()

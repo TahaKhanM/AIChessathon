@@ -1,5 +1,4 @@
-"""Transposition-table tests: packing, three-identity rules, mate
-normalization, sweep capacities, strict-audit comparison. Spec §3.3."""
+"""Transposition table packing, identity, score reuse and replacement."""
 
 from __future__ import annotations
 
@@ -43,7 +42,6 @@ def test_default_size_is_128mib() -> None:
 
 
 def test_sweep_capacities() -> None:
-    """Gate-4 sizes: 64/128/256/512 MiB all construct at the requested budget."""
     for mib in SWEEP_MIB:
         tt = TranspositionTable(mib=mib)
         assert tt.bytes == mib << 20
@@ -65,33 +63,18 @@ def test_store_probe_roundtrip() -> None:
 
 
 def test_mate_ply_normalization_every_depth() -> None:
-    """Gate 3: mate scores survive store/load at every ply.
-
-    A node-local "mate in k" at ply p is stored ply-independently and
-    denormalized back relative to the probing node's ply.
-    """
+    """A forced mate stays the same distance away at any probing ply."""
     tt = TranspositionTable(mib=1)
     c = ctx()
     key = 0x0123456789ABCDEF  # gitleaks:allow -- deterministic position-key fixture
-    for ply in range(0, 200):
+    for ply in range(200):
         for k in range(1, 64):
-            local_win = MATE - ply - k  # win: mate k plies from this node
-            tt.clear()
-            tt.store(key, 0x111, local_win, 0, 10, BOUND_EXACT, c, ply)
-            pr = tt.probe(key, ply, c)
-            assert pr.hit and pr.score == local_win
-            # Denormalized to a different ply: mate is still k plies out.
-            for q in (0, ply, ply + 3, 150):
-                pr2 = tt.probe(key, q, c)
-                assert pr2.score == MATE - k - q
-            local_loss = -(MATE - ply - k)  # being mated k plies out
-            tt.clear()
-            tt.store(key, 0x111, local_loss, 0, 10, BOUND_EXACT, c, ply)
-            pr = tt.probe(key, ply, c)
-            assert pr.hit and pr.score == local_loss
-            for q in (0, ply, ply + 3, 150):
-                pr2 = tt.probe(key, q, c)
-                assert pr2.score == -MATE + k + q
+            for sign in (-1, 1):
+                score = sign * (MATE - ply - k)
+                tt.store(key, 0x111, score, 0, 10, BOUND_EXACT, c, ply)
+                for q in (0, ply, ply + 3, 150):
+                    probe = tt.probe(key, q, c)
+                    assert probe.hit and probe.score == sign * (MATE - k - q)
 
 
 def test_score_codec_unit() -> None:
@@ -121,7 +104,7 @@ def test_value_context_gates_score_not_hint() -> None:
 def test_horizon_gating_near_cap() -> None:
     tt = TranspositionTable(mib=1)
     key = 0x1111222233334444
-    # stored far from the cap: reusable anywhere
+    # Both positions are far from the ply cap.
     tt.store(key, 1, 200, 0, 10, BOUND_LOWER, ctx(horizon=600), ply=0)
     assert tt.probe(key, 0, ctx(horizon=590)).cutoff_ok
     # stored near the cap: only same-band reuse cuts off
@@ -153,7 +136,7 @@ def test_model_utility_identity() -> None:
     assert wrong_model.move16 == 5
 
 
-def test_upper_bound_never_cutoffs_below_alpha_mismatch() -> None:
+def test_upper_bound_score_roundtrip() -> None:
     tt = TranspositionTable(mib=1)
     key = 0x12340000ABCD0000
     c = ctx()
@@ -182,17 +165,11 @@ def test_same_key_shallow_does_not_evict_deep() -> None:
     assert pr.depth == 12 and pr.score == 200
 
 
-# Same-key replacement policy: worth = depth (+2 for EXACT)
-# minus 4 plies per generation of age — the same scale the cross-key cluster
-# scan uses. The incumbent is replaced only on a strict win, or on a tie when
-# the new entry is not shallower. Every decision edge is probed below.
-
+# Exact scores get two extra plies. Age costs four plies per generation.
 SAME_KEY = 0xA5A5C3C30F0F5A5A
 
 
 def test_same_key_exact_survives_shallower_bound() -> None:
-    """The defect case: a bound 1-3 plies shallower must not evict a
-    deeper EXACT (pre-repair it did — only d < odepth-3 was refused)."""
     for gap in (1, 2, 3, 5):
         for bnd in (BOUND_UPPER, BOUND_LOWER):
             tt = TranspositionTable(mib=1)
@@ -219,7 +196,6 @@ def test_same_key_exact_survives_shallower_exact() -> None:
 
 
 def test_same_key_deeper_entries_replace() -> None:
-    """Strictly deeper new entries win regardless of bound class."""
     tt = TranspositionTable(mib=1)
     c = ctx()
     tt.store(SAME_KEY, 1, 50, 0, 8, BOUND_EXACT, c, ply=0)
@@ -265,8 +241,7 @@ def test_same_key_bound_survives_shallower_bound() -> None:
 
 
 def test_same_key_exact_replaces_bound_one_ply_shallower() -> None:
-    """A fresh EXACT outranks a bound within a ply of its depth; two plies
-    shallower it does not (worth 12 < 12)."""
+    """An exact score wins a one-ply deficit. A two-ply tie keeps the deeper entry."""
     tt = TranspositionTable(mib=1)
     c = ctx()
     tt.store(SAME_KEY, 1, 50, 0, 12, BOUND_LOWER, c, ply=0)
@@ -357,14 +332,7 @@ def test_strict_table_identity() -> None:
 
 
 def test_production_vs_strict_audit() -> None:
-    """Compare production heuristic reuse against strict-audit behaviour.
-
-    Production is *stricter* than the oracle on halfmove/horizon proximity
-    (score reuse refused near rule50/cap) and *coarser* on repetition count
-    (band equality, not exact). A cutoff is a declared-heuristic event;
-    a strict-confirmed probe must always at least hit geometrically, and a
-    production cutoff may never come from a different-position tag.
-    """
+    """Even a heuristic cutoff must return the score for the correct position."""
     tt = TranspositionTable(mib=1)
     st = StrictTable()
     rng = random.Random(7)
@@ -382,7 +350,6 @@ def test_production_vs_strict_audit() -> None:
         st.store(ident, i & 0x7FFF, i % 500 - 250, i % 300 - 150, 5, BOUND_EXACT)
         stored[k] = (half, horizon, rep, unk)
     prod_cutoff_confirmed = 0
-    prod_cutoff_heuristic = 0
     prod_hint_only = 0
     strict_confirmed = 0
     strict_evicted = 0
@@ -406,18 +373,11 @@ def test_production_vs_strict_audit() -> None:
             if pr.cutoff_ok:
                 if strict_hit:
                     prod_cutoff_confirmed += 1
-                else:
-                    prod_cutoff_heuristic += 1
                 assert pr.score == i % 500 - 250  # same-position score
     assert strict_confirmed > 0
     assert strict_evicted <= strict_confirmed // 20  # evictions are rare
     assert prod_cutoff_confirmed > 0
     assert prod_hint_only > 0  # the gates actually fire
-    print(
-        f"\nproduction-vs-strict audit: strict_confirmed={strict_confirmed} "
-        f"evicted={strict_evicted} cutoffs_confirmed={prod_cutoff_confirmed} "
-        f"cutoffs_heuristic={prod_cutoff_heuristic} hint_only={prod_hint_only}"
-    )
 
 
 def test_no_bogus_entry_after_clear() -> None:
