@@ -41,6 +41,7 @@ _CHILD_SRC = textwrap.dedent(
         w = EvalWeights.random(1234) if kind else None
         s = CompiledSearcher(tt=TranspositionTable(mib=4), check_mask=15,
                              weights=w, eval_kind=kind)
+        assert s.choose_move(GameState.from_fen(START), 0, root_answer=lambda _: "e2e4") == "e2e4"
         for fen, d in ((START, 1), (START, 3), (KIWI, 3)):
             r = s.search(GameState.from_fen(fen), hard_ns=far(), max_depth=d)
             out["searches"].append(

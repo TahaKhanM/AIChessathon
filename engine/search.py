@@ -1,22 +1,18 @@
-"""Iterative-deepening PVS, quiescence and abort-safe search.
+"""Principal variation search with a legal fallback at every completed depth.
 
-The reference search operates on Board and GameState. Ply-indexed state
-supports transactional unwind and the parallel compiled implementation.
-A legal fallback is established before expensive work; only completed
-iterations publish their principal variation.
-
-Technique provenance: selective reductions follow published Stockfish,
-Ethereal and Weiss designs (see README.md). Constants are
-heuristic configuration and require complete-engine measurement.
-
-Draw estimates depend on history and counters. Null moves are search
-devices and never enter played history or consume the legal-game horizon."""
+Selective reductions follow Stockfish, Ethereal and Weiss (see README.md).
+A null move bounds the repetition scan without advancing the game clock.
+"""
 
 from __future__ import annotations
 
+import json
 import math
+import operator
 import time
+from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -211,12 +207,8 @@ TUNING_EXTRA = {
 
 PARAM_DEFAULTS = {**DEFAULT_PARAMS, **TUNING_EXTRA}
 
-# (lo, hi) bounds for every tunable: loader validation and the SPSA range.
-# Bounds are sanity rails, not tuned ranges — the SPSA spec picks per-param
-# steps inside them.
-# Depth-gated mechanisms are disabled by an unreachable gate value: a *_depth
-# of -1 (condition `depth <= d` / `depth < d`) or a min-depth above MAX_DEPTH
-# (condition `depth >= d`) can never fire. Factorial "off" levels use those.
+# Validate tuning overrides before packing them into the compiled context.
+# A minimum depth above MAX_DEPTH disables the corresponding heuristic.
 PARAM_BOUNDS = {
     "rfp_depth": (-1, 16),
     "rfp_margin": (10, 400),
@@ -374,25 +366,15 @@ class TuningError(ValueError):
 
 
 def load_search_params(source: dict | str | Path | None) -> dict:
-    """Validated, transactional tuning for the search.
-
-    ``source`` may be a params dict, a JSON object (with an optional top-level
-    ``"search"`` section), or a path to such a JSON file. ``None`` returns a
-    copy of the defaults. The whole document is validated BEFORE anything is
-    produced: an unknown key, a non-integer value or an out-of-bounds value is
-    a load-time error, never a partially-applied override.
-    """
-    import json as _json
-    from pathlib import Path as _Path
-
+    """Validate all overrides from a dictionary or JSON file before search."""
     if source is None:
         return dict(PARAM_DEFAULTS)
-    if isinstance(source, (str, _Path)):
+    if isinstance(source, (str, Path)):
         try:
-            doc = _json.loads(_Path(source).read_text())
+            doc = json.loads(Path(source).read_text())
         except OSError as e:
             raise TuningError(f"tuning file unreadable: {e}") from e
-        except _json.JSONDecodeError as e:
+        except json.JSONDecodeError as e:
             raise TuningError(f"tuning file is not valid JSON: {e}") from e
     elif isinstance(source, dict):
         doc = source
@@ -749,70 +731,41 @@ def _victim_type(captured: int) -> int:
     return captured % 6 + 1
 
 
+@dataclass(slots=True)
 class Info:
-    """Per-search counters and control (the compiled-port ``info`` block)."""
+    """Live counters for the iteration in progress."""
 
-    __slots__ = (
-        "nodes",
-        "qnodes",
-        "seldepth",
-        "tt_hits",
-        "root_best",
-        "root_score",
-        "root_depth",
-        "best_nodes",
-        "null_min_ply",
-        "root_hint",
-        "phase",
-    )
-
-    def __init__(self) -> None:
-        self.nodes = 0
-        self.qnodes = 0
-        self.seldepth = 0
-        self.tt_hits = 0
-        self.root_best = 0
-        self.root_score = -INF
-        self.root_depth = 0
-        self.best_nodes = 0
-        self.null_min_ply = 0
-        self.root_hint = 0
-        self.phase = 0  # abort-coverage marker: 0=driver, 1=_ab, 2=_qs
+    nodes: int = 0
+    qnodes: int = 0
+    seldepth: int = 0
+    tt_hits: int = 0
+    root_best: int = 0
+    root_score: int = -INF
+    root_depth: int = 0
+    best_nodes: int = 0
+    null_min_ply: int = 0
+    root_hint: int = 0
+    phase: int = 0  # 0 driver, 1 main search, 2 quiescence
 
 
+@dataclass(slots=True)
 class SearchResult:
-    __slots__ = (
-        "move",
-        "score",
-        "depth",
-        "seldepth",
-        "nodes",
-        "qnodes",
-        "elapsed_ms",
-        "aborted",
-        "partial",
-        "iterations",
-        "pv",
-        "fallback_used",
-        "best_effort",
-        "contender_gap",
-    )
+    """Last completed decision, plus counters that include interrupted work."""
 
-    def __init__(self) -> None:
-        self.move = 0
-        self.score = 0
-        self.depth = 0
-        self.seldepth = 0
-        self.nodes = 0
-        self.qnodes = 0
-        self.elapsed_ms = 0.0
-        self.aborted = False
-        self.partial = False
-        self.iterations: list[tuple[int, int, int, int]] = []
-        self.pv: list[int] = []
-        self.fallback_used = False
-        self.best_effort = 0.0
-        self.contender_gap = -1
+    move: int = 0
+    score: int = 0
+    depth: int = 0
+    seldepth: int = 0
+    nodes: int = 0
+    qnodes: int = 0
+    elapsed_ms: float = 0.0
+    aborted: bool = False
+    partial: bool = False
+    iterations: list[tuple[int, int, int, int]] = field(default_factory=list)
+    pv: list[int] = field(default_factory=list)
+    fallback_used: bool = False
+    best_effort: float = 0.0
+    contender_gap: int = -1
 
     @property
     def uci(self) -> str:
@@ -823,14 +776,76 @@ class SearchResult:
         return [move_to_uci(m) for m in self.pv]
 
 
-class Searcher:
-    """ID-PVS over a ``GameState``; abort-safe, legal-fallback-first.
+def resolve_root_answer(answer: int | str | None, moves: list[int]) -> int:
+    """Match a UCI string or compact from/to/promotion code to a legal move."""
+    if answer is None or isinstance(answer, bool):
+        return 0
+    if isinstance(answer, str):
+        return next((m for m in moves if move_to_uci(m) == answer), 0)
+    try:
+        code = operator.index(answer)
+    except TypeError:
+        return 0
+    if code < 0:
+        return 0
+    return next((m for m in moves if (m & 0x7FFF) == (code & 0x7FFF)), 0)
 
-    ``eval_fn(board) -> int`` returns the RAW static evaluation in centipawns
-    from the side to move — never a corrected score. ``on_make``/``on_unmake``
-    callbacks let an accumulator subscribe to the same transactional
-    unwind the abort gate exercises.
-    """
+
+class SearchDriver(ABC):
+    """Root handling shared by the Python and Numba searchers."""
+
+    now: Callable[[], int]
+
+    @abstractmethod
+    def search(
+        self,
+        state: GameState,
+        soft_ns: int = 0,
+        hard_ns: int = 0,
+        max_depth: int = MAX_DEPTH,
+        node_limit: int = 0,
+        root_hint: int = 0,
+        scaler: IterationScaler | None = None,
+    ) -> SearchResult:
+        """Search the position and restore the board before returning."""
+
+    def choose_move(
+        self,
+        state: GameState,
+        time_left_ms: int,
+        increment_ms: int = 500,
+        allocator: TimeAllocator | None = None,
+        root_answer: Callable[[GameState], int | str | None] | None = None,
+        max_depth: int = MAX_DEPTH,
+    ) -> str:
+        """Try an optional book or tablebase, then search within the clock budget."""
+        # A separate root list cannot be overwritten by recursive move ordering.
+        buf = [0] * MAX_MOVES
+        n = generate_legal(state.board, buf)
+        if not n:
+            return "0000"
+        legal = buf[:n]
+        if root_answer is not None:
+            try:
+                candidate = resolve_root_answer(root_answer(state), legal)
+            except Exception:
+                candidate = 0  # A failed external lookup is a miss.
+            if candidate:
+                return move_to_uci(candidate)
+
+        allocator = allocator or TimeAllocator()
+        budget = allocator.allocate(time_left_ms, increment_ms, state.board.absolute_ply())
+        result = self.search(
+            state,
+            soft_ns=budget.soft_ns,
+            hard_ns=self.now() + budget.hard_ns - allocator.unwind_margin_ns,
+            max_depth=max_depth,
+        )
+        return move_to_uci(result.move if result.move in legal else legal[0])
+
+
+class Searcher(SearchDriver):
+    """Python search with a side-to-move evaluator and reversible move callbacks."""
 
     def __init__(
         self,
@@ -845,31 +860,14 @@ class Searcher:
         self.tt = tt if tt is not None else TranspositionTable()
         self.hist = history if history is not None else HistoryTables()
         self.eval_fn = eval_fn or simple_eval
-        # Transactional: the whole document is validated BEFORE anything is
-        # applied — a bad key can never leave a half-tuned searcher.
         self.params = load_search_params(params)
         p = self.params
         self.lmr = build_lmr_table(p["lmr_base_x100"], p["lmr_div_x100"])
-        # Piece-value vector shared by capture ordering, SEE, qsearch gain and
-        # ProbCut gates — the eval function's own scale is unaffected.
-        self.pval = (
-            p["val_pawn"],
-            p["val_knight"],
-            p["val_bishop"],
-            p["val_rook"],
-            p["val_queen"],
-            0,
-        ) * 2
-        self.see_value = (
-            p["val_pawn"],
-            p["val_knight"],
-            p["val_bishop"],
-            p["val_rook"],
-            p["val_queen"],
-            p["val_king_see"],
-        )
+        # A king has no material value but is the last attacker considered in SEE.
+        pieces = (p["val_pawn"], p["val_knight"], p["val_bishop"], p["val_rook"], p["val_queen"])
+        self.pval = (*pieces, 0) * 2
+        self.see_value = (*pieces, p["val_king_see"])
         self.eval_clamp = p["eval_clamp"]
-        # History-side coefficients ride the same params dict.
         for attr, key in (
             ("corr_weight_cap", "corr_weight_cap"),
             ("corr_pawn_w", "corr_pawn_w"),
@@ -884,7 +882,6 @@ class Searcher:
                 setattr(self.hist, attr, p[key])
         self.trace_enabled = trace
         self.trace: list[tuple[int, str, int]] = []
-        # Structured why-records (trace-gated): (ply, reason, move, detail).
         self.events: list[tuple[int, str, int, dict]] = []
         self.stats = {name: 0 for name in REASONS}
         self.now = now or time.monotonic_ns
@@ -901,13 +898,8 @@ class Searcher:
         self.moves = [[0] * MAX_MOVES for _ in range(SEARCH_PATH)]
         self.scores = [[0] * MAX_MOVES for _ in range(SEARCH_PATH)]
         self.quiets = [[0] * MAX_MOVES for _ in range(SEARCH_PATH)]
-        # Search-stack "move that produced the position at ply+1" records.
-        # ss_piece uses -1 (board.EMPTY) as the no-previous-move sentinel:
-        # piece code 0 is a real white pawn and must never collide with it.
-        # The slots are WRITE-once per make and read only on the live path
-        # (a parent's slot is rewritten before each child search), so unmake
-        # deliberately leaves them — callers must never read a slot for a ply
-        # whose position is not currently made on the board.
+        # Only the live path is valid. Use -1 for an absent piece because
+        # zero already denotes a white pawn.
         self.ss_move = [0] * (SEARCH_PATH + 8)
         self.ss_piece = [-1] * (SEARCH_PATH + 8)
         self.ss_eval = [-INF] * (SEARCH_PATH + 8)
@@ -2077,9 +2069,7 @@ class Searcher:
         self._root_scores = {}
         scaler = scaler or IterationScaler()
 
-        # A root already terminal under the referee's ordering is decided
-        # once, here — no iteration runs on it. ``_ab`` carries the same
-        # check so the root node agrees even when driven directly.
+        # Checkmate takes precedence over the fifty-move rule and ply cap.
         term = referee_terminal(state)
         if term is not None:
             self._note(_ROOT_REASON[term[1]], 0)
@@ -2121,16 +2111,11 @@ class Searcher:
                     if self.params["asp_fail_low_blend"]:
                         beta = (alpha + beta) // 2
                     alpha = max(score - delta, -INF)
-                    delta += (
-                        delta * self.params["asp_widen_pct"] // 100 + self.params["asp_widen_add"]
-                    )
                 elif score >= beta:
                     beta = min(score + delta, INF)
-                    delta += (
-                        delta * self.params["asp_widen_pct"] // 100 + self.params["asp_widen_add"]
-                    )
                 else:
                     break
+                delta += delta * self.params["asp_widen_pct"] // 100 + self.params["asp_widen_add"]
             now = self.now()
             if self.deadline.stop:
                 # Leave the last complete move and principal variation intact.
@@ -2196,67 +2181,3 @@ class Searcher:
         if len(vals) < 2:
             return -1
         return vals[0] - vals[1]
-
-    def choose_move(
-        self,
-        state: GameState,
-        time_left_ms: int,
-        increment_ms: int = 500,
-        allocator: TimeAllocator | None = None,
-        root_answer: Callable[[GameState], int | str | None] | None = None,
-        max_depth: int = MAX_DEPTH,
-    ) -> str:
-        """Full move-choice path: fallback → stored answer → bounded search.
-
-        A book or tablebase callback may return a move int, a UCI string
-        or None. A missing, illegal or failed lookup falls back to search.
-        """
-        board = state.board
-        n = generate_legal(board, self.moves[0])
-        if n == 0:
-            return "0000"
-        fallback = self.moves[0][0]
-        if root_answer is not None:
-            try:
-                ans = root_answer(state)
-            except Exception:
-                ans = None
-            if ans is not None:
-                cand = self._resolve_answer(ans, n)
-                if cand:
-                    return move_to_uci(cand)
-                # stored answer existed but wasn't legal — fall through to
-                # search rather than play an illegal move
-        allocator = allocator or TimeAllocator()
-        alloc = allocator.allocate(time_left_ms, increment_ms, board.absolute_ply())
-        res = self.search(
-            state,
-            soft_ns=alloc.soft_ns,
-            hard_ns=self.now() + alloc.hard_ns - allocator.unwind_margin_ns,
-            max_depth=max_depth,
-        )
-        move = res.move or fallback
-        # Legality recheck against a freshly generated list before returning
-        # to guard against a stale or corrupt table entry.
-        n2 = generate_legal(board, self.moves[0])
-        legal = False
-        for i in range(n2):
-            if self.moves[0][i] == move:
-                legal = True
-                break
-        if not legal:
-            move = self.moves[0][0] if n2 else fallback
-        return move_to_uci(move)
-
-    def _resolve_answer(self, ans: int | str, n: int) -> int:
-        buf = self.moves[0]
-        if isinstance(ans, str):
-            for i in range(n):
-                if move_to_uci(buf[i]) == ans:
-                    return buf[i]
-            return 0
-        cand = int(ans)
-        for i in range(n):
-            if buf[i] == cand or (buf[i] & 0x7FFF) == (cand & 0x7FFF):
-                return buf[i]
-        return 0

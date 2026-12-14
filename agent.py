@@ -6,8 +6,6 @@ separately through engine.agent_rx with an explicit model artifact.
 
 import chess
 
-from engine.board import Board, move_to_uci
-from engine.movegen import generate_legal
 from engine.search import Searcher, simple_eval
 from engine.state import GameState
 from engine.tt import TranspositionTable
@@ -27,12 +25,10 @@ def get_move(fen: str, time_left_ms: int) -> str:
     if not validated.is_valid():
         raise ValueError("FEN does not describe a valid chess position")
     fen = validated.fen(en_passant="fen")
-    incoming = Board.from_fen(fen)
-    moves = [0] * 256
-    count = generate_legal(incoming, moves)
-    if not count:
+    # Verify the engine's answer independently, against the original FEN.
+    legal = [move.uci() for move in validated.legal_moves]
+    if not legal:
         return "0000"
-    fallback = moves[0]
     if _state is None:
         _state = GameState.from_fen(fen)
     else:
@@ -41,7 +37,7 @@ def get_move(fen: str, time_left_ms: int) -> str:
         except ValueError:
             _state = GameState.from_fen(fen)
     uci = _searcher.choose_move(_state, max(0, int(time_left_ms)))
-    if uci not in {move_to_uci(m) for m in moves[:count]}:
-        uci = move_to_uci(fallback)
+    if uci not in legal:
+        uci = legal[0]
     _state.apply_own_uci(uci)
     return uci

@@ -16,7 +16,7 @@ from engine.clock import SoftAllocator, SoftScaler, now_ns
 from engine.evaluate import Evaluator, EvalWeights
 from engine import model_io
 from engine.movegen import generate_legal
-from engine.search import Searcher, SearchResult, simple_eval
+from engine.search import Searcher, SearchResult, resolve_root_answer, simple_eval
 from engine.state import GameState, referee_terminal
 from engine.tt import TranspositionTable
 from engine.history import HistoryTables
@@ -147,18 +147,13 @@ class Agent:
             eval_fn=self._eval,
             check_mask=CHECK_MASK,
         )
-        # Accumulator subscription: on_make fires pre-make, on_unmake post-
-        # unmake. Both must never raise (a raised callback escapes the search
-        # with ancestor moves still made); faults flip _stack_ok so eval_fn
-        # degrades to simple_eval for the rest of the call.
+        # Update the accumulator before each move and pop it after undo.
         self.searcher.on_make.append(self._on_make)
         self.searcher.on_unmake.append(self._on_unmake)
 
         self.state: GameState | None = None
         self._stack_ok = True
-        # Non-search per-call work (parse/observe/set_root/apply/emit) is
-        # subtracted from the clock before allocating, so the bounded search
-        # plus this overhead stays inside the per-move share.
+        # Reserve time for FEN parsing, history and the final legality check.
         self.overhead_ms = 25.0
         self.eval_faults = 0
         self.history_resets = 0
@@ -204,43 +199,24 @@ class Agent:
 
     def _reconcile(self, fen: str, incoming: Board) -> GameState:
         """Fold the observed FEN into game history; reset conservatively."""
-        if self.state is None:
-            self.state = GameState(
-                incoming,
-                model_version=self.model_version,
-                utility_version=self.utility_version,
-            )
-            return self.state
-        st = self.state
-        prev_board = st.board
-        try:
-            st.observe_fen(fen)
-        except Exception as exc:
-            self.state = GameState(
-                incoming,
-                model_version=self.model_version,
-                utility_version=self.utility_version,
-            )
+        if self.state is not None:
+            previous = self.state.board
+            try:
+                self.state.observe_fen(fen)
+            except Exception as exc:
+                reason = {"reason": "observe_exception", "error": repr(exc)[:300]}
+            else:
+                if self.state.board is previous:
+                    return self.state
+                reason = {"reason": "unmatched_observation"}
             self.history_resets += 1
             _emit(
-                {
-                    "event": "history_discontinuity",
-                    "reason": "observe_exception",
-                    "error": repr(exc)[:300],
-                    "history_resets": self.history_resets,
-                }
+                {"event": "history_discontinuity", "history_resets": self.history_resets, **reason}
             )
-            return self.state
-        if st.board is not prev_board:
-            self.history_resets += 1
-            _emit(
-                {
-                    "event": "history_discontinuity",
-                    "reason": "unmatched_observation",
-                    "history_resets": self.history_resets,
-                }
-            )
-        return st
+        self.state = GameState(
+            incoming, model_version=self.model_version, utility_version=self.utility_version
+        )
+        return self.state
 
     def _root_answer(self, state: GameState) -> tuple[str | None, str]:
         """Return (uci, "hit"|"miss"|"ineligible"); never raises."""
@@ -263,23 +239,9 @@ class Agent:
             return None, "miss"
         if ans is None:
             return None, "miss"
-        # Membership check against a freshly generated legal list — an asset
-        # answer that is not a legal move of the current root is discarded.
         n = generate_legal(b, _MOVES)
-        if isinstance(ans, str):
-            for i in range(n):
-                if move_to_uci(_MOVES[i]) == ans:
-                    return ans, "hit"
-            return None, "miss"
-        try:
-            cand = int(ans)
-        except (TypeError, ValueError):
-            return None, "miss"
-        for i in range(n):
-            m = _MOVES[i]
-            if m == cand or (m & 0x7FFF) == (cand & 0x7FFF):
-                return move_to_uci(m), "hit"
-        return None, "miss"
+        move = resolve_root_answer(ans, _MOVES[:n])
+        return (move_to_uci(move), "hit") if move else (None, "miss")
 
     def _search(self, state: GameState, time_left_ms: int) -> tuple[SearchResult | None, Any]:
         alloc = self.allocator.allocate(
@@ -400,16 +362,15 @@ class Agent:
                             }
                         )
                     move = committed_move(result, fallback)
-                    if result is not None:
-                        if result.partial and result.pv and result.move != result.pv[0]:
-                            _emit(
-                                {
-                                    "event": "pv_guard",
-                                    "discarded": move_to_uci(result.move),
-                                    "played": move_to_uci(result.pv[0]),
-                                    "depth": result.depth,
-                                }
-                            )
+                    if result and result.partial and result.pv and result.move != result.pv[0]:
+                        _emit(
+                            {
+                                "event": "pv_guard",
+                                "discarded": move_to_uci(result.move),
+                                "played": move_to_uci(result.pv[0]),
+                                "depth": result.depth,
+                            }
+                        )
                     # Legality recheck against a freshly generated list.
                     n2 = generate_legal(state.board, _MOVES)
                     legal = any(_MOVES[i] == move for i in range(n2))
