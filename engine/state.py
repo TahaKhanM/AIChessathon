@@ -1,6 +1,6 @@
 """FEN counters, observed history, keys, terminal handling.
 
-Maintains the three distinct identities from spec section 3.3:
+Keep three identities separate, namely
 geometric/legal position identity, value context (halfmove counter,
 remaining absolute horizon, model/utility version) and repetition context
 (known reversible history, unknown-prefix status, hypothetical search path).

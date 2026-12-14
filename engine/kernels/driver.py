@@ -20,7 +20,7 @@ import numpy as np
 
 from engine.board import Board, move_to_uci
 from engine.clock import IterationScaler, TimeAllocator
-from engine.movegen import generate_legal
+from engine.movegen import generate_legal, in_check
 from engine.search import (
     DRAW,
     INF,
@@ -40,11 +40,8 @@ from engine.kernels import search_nb as SN
 class CompiledSearcher:
     """Drop-in compiled counterpart of ``engine.search.Searcher``.
 
-    Args mirror the oracle: ``tt`` (shared clusters), ``params`` overrides,
-    ``eval_kind`` selects the eval path (0 = simple_eval stand-in,
-    1 = F512-EF accumulator; requires ``weights``), ``check_mask`` is the
-    deadline poll mask (compiled nodes are ~0.2us so the default is the
-    large clock mask, matching the search comment).
+    Set eval_kind=0 for the classical evaluator or 1 for an F512 model.
+    The transposition table shares storage with the Python implementation.
     """
 
     def __init__(
@@ -88,7 +85,6 @@ class CompiledSearcher:
         self.hist = None
         self.state: GameState | None = None
         self.board: Board = Board()
-        self._pending_pv: list[int] = []
 
     # -- state sync --------------------------------------------------------
 
@@ -149,8 +145,14 @@ class CompiledSearcher:
         board = state.board
         buf = [0] * 256
         n_root = generate_legal(board, buf)
+        self._sync_state(state)
+        # Early exits must not report counters or moves from the last call.
+        self.st[L.I_NODES] = self.st[L.I_QNODES] = self.st[L.I_SELDEPTH] = 0
+        self.st[L.I_ROOTBEST] = 0
+        self.st[L.I_ROOTSCORE] = -INF
         if n_root == 0:
-            result.aborted = True
+            result.score = -MATE if in_check(board) else DRAW
+            result.elapsed_ms = (self.now() - started) / 1e6
             return result
         fallback = buf[0]
         if root_hint:
@@ -160,22 +162,22 @@ class CompiledSearcher:
                     break
         result.move = fallback
 
-        self._sync_state(state)
-        # A root already terminal under the referee's ordering is decided
-        # once, here — no iteration runs on it. The kernel's n_ab still
-        # skips draw adjudication at ply 0 (W08 parity gap; the kernel is
-        # not on the shipped import closure), so the driver check is what
-        # keeps the compiled path's root honest.
+        # The recursive kernel handles draws only below the root.
         term = referee_terminal(state)
         if term is not None:
             result.score = DRAW if term[0] == "draw" else -MATE
-            result.nodes = int(self.st[L.I_NODES])
             result.elapsed_ms = (self.now() - started) / 1e6
             return result
         # The kernel clock's epoch differs from time.monotonic_ns on some
         # platforms, so pass the remaining *budget* (ns) — k_begin anchors
         # it against its own clock_ns() stamp.
-        hard_budget = max(0, int(hard_ns) - self.now()) if hard_ns else 0
+        now = self.now()
+        if hard_ns and hard_ns <= now:
+            # The kernel reserves a zero duration for unlimited searches.
+            result.aborted = result.fallback_used = True
+            result.elapsed_ms = (now - started) / 1e6
+            return result
+        hard_budget = int(hard_ns) - now if hard_ns else 0
         SN.k_begin(self.ctx, hard_budget, int(node_limit), self._check_mask)
         st = self.st
         st[L.I_ROOTHINT] = int(root_hint)
@@ -237,6 +239,7 @@ class CompiledSearcher:
                 # when no iteration has completed. Same abort-safe commit
                 # rule as engine.search.Searcher.search.
                 result.aborted = True
+                result.fallback_used = result.depth == 0
                 result.partial = True
                 break
             result.move = int(st[L.I_ROOTBEST])

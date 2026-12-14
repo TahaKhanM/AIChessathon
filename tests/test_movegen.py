@@ -1,4 +1,4 @@
-"""W01 movegen: perft, python-chess differential, pins, castling, EP."""
+"""movegen: perft, python-chess differential, pins, castling, EP."""
 
 from __future__ import annotations
 

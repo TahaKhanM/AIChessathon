@@ -1,4 +1,4 @@
-"""End-to-end integration tests for the wired RX-FINAL agent (spec 3.1).
+"""End-to-end integration tests for the F512 agent.
 
 Covers the full path ``get_move(fen, time_left_ms) -> UCI``: FEN parse,
 legal fallback before expensive work, observed-history reconciliation with
@@ -58,12 +58,15 @@ def _diag_sink(monkeypatch) -> list[dict]:
 
 @pytest.fixture(scope="module")
 def weights() -> EvalWeights:
-    return EvalWeights.random(0x5EED)
+    weights = EvalWeights.random(0x5EED)
+    # Match deployment, where JIT warmup runs before the first move clock.
+    agent_rx._warm(agent_rx.Agent(weights, {"seed": 0x5EED}, tt_mib=1))
+    return weights
 
 
 @pytest.fixture()
 def agent(weights, monkeypatch):
-    """A fresh wired Agent (no kernel warm; first eval compiles lazily)."""
+    """Fresh history, transposition table and evaluator state for each test."""
     diags = _diag_sink(monkeypatch)
     ag = agent_rx.Agent(weights, {"weights": "random", "seed": 0x5EED}, tt_mib=8)
     yield ag, diags
@@ -102,22 +105,24 @@ def test_model_roundtrip_parity(weights):
         assert evaluate_fresh(weights, board) == evaluate_fresh(w2, board)
 
 
-def test_frugal_decode_matches_read_model(weights):
-    """The chunked container decode is byte-identical to read_model."""
-    blob = model_io.write_model(agent_rx.model_dict_from_weights(weights, {"t": 1}))
-    ref = model_io.read_model(blob)
-    got = agent_rx.read_model_frugal(blob)
-    assert set(ref) == set(got)
-    for name in ref:
-        if name == "_meta":
-            assert ref[name] == got[name]
-        else:
-            assert np.array_equal(ref[name], got[name]), name
-    # and it rejects what read_model rejects
-    bad = bytearray(blob)
-    bad[-1] ^= 1
+def test_export_path_and_numpy_wrapper_agree(weights, tmp_path):
+    blob = model_io.write_model(agent_rx.model_dict_from_weights(weights, {"seed": 1234}))
+    direct = tmp_path / "pilot.rxf1"
+    direct.write_bytes(blob)
+    wrapped = tmp_path / "weights.npy"
+    np.save(wrapped, np.frombuffer(blob, dtype=np.uint8))
+    board = Board.from_fen(STARTPOS)
+    expected = evaluate_fresh(weights, board)
+    for path in (direct, wrapped):
+        loaded, meta = agent_rx.load_weights(path)
+        assert meta["seed"] == 1234
+        assert evaluate_fresh(loaded, board) == expected
+    direct.write_bytes(blob[:-1])
     with pytest.raises(model_io.ModelFormatError):
-        agent_rx.read_model_frugal(bytes(bad))
+        agent_rx.load_weights(direct)
+    np.save(wrapped, np.array([1, 2], dtype=np.int64))
+    with pytest.raises(model_io.ModelFormatError):
+        agent_rx.load_weights(wrapped)
 
 
 def test_evaluator_is_the_value_fn(agent):
@@ -349,7 +354,7 @@ def test_aborted_iteration_keeps_completed_pv(agent):
 def test_get_move_never_plays_torn_pv(agent, monkeypatch):
     """The packaged path plays the completed PV head, never a torn root move.
 
-    Agent-level guarantee independent of the search driver (R16 blocker 1):
+    Agent-level guarantee independent of the search driver:
     if a SearchResult carries partial=True with a completed PV, get_move
     returns pv[0] even when result.move holds a different legal root move.
     """
@@ -433,6 +438,9 @@ def test_board_desync_detected_and_rebuilt(agent, monkeypatch):
     assert uci in _legal_set(Board.from_fen(STARTPOS))
     assert ag.fallback_events == 1
     assert any(d.get("reason") == "fallback:board_desync" for d in diags)
+    expected = chess.Board()
+    expected.push_uci(uci)
+    assert ag.state.board.to_fen() == expected.fen(en_passant="fen")
 
 
 def test_evaluator_fault_degrades_to_simple_eval(agent, monkeypatch):
@@ -445,6 +453,7 @@ def test_evaluator_fault_degrades_to_simple_eval(agent, monkeypatch):
     uci = ag.get_move(STARTPOS, 5000)
     assert uci in _legal_set(Board.from_fen(STARTPOS))
     assert ag.eval_faults >= 1
+    assert not np.any(ag.searcher.tt.clusters)
     assert any(d.get("reason") == "fallback:evaluator_fault" for d in diags)
 
 

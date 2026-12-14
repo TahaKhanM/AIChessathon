@@ -1,12 +1,5 @@
 """Kernel context layout — the flat-array contract for the compiled hot path.
 
-W08-numba work item: ``engine/kernels`` compiles the RX-FINAL hot path
-(board, movegen, search, evaluation, TT, histories, hard clock) into Numba
-nopython mode.  The pure-Python modules under ``engine/`` remain the scalar
-reference oracle; this package never replaces them.
-
-State model — flat "arena" arrays
----------------------------------
 Every byte of mutable search/eval state lives in a small set of 1-D NumPy
 arrays, one per element dtype, bundled into the 8-tuple ``ctx``::
 
@@ -26,10 +19,6 @@ one compiled specialization serves both.
 Region order rule: weight-table regions always come LAST in their arena, so
 every offset below is a compile-time constant regardless of configuration.
 
-Spec contract honoured here (docs/architecture.md §§3.4/4.5):
-explicit preallocated arrays for board state, move lists, search stack,
-accumulators and time state; no Python object allocation inside the
-recursive loop; monotonic hard clock via the validated objmode bridge.
 """
 
 from __future__ import annotations
@@ -285,7 +274,7 @@ LOG_STRIDE = 5
 ROOT_SCORE_SENT = np.int32(0x7FFFFFFF)
 
 # ---------------------------------------------------------------------------
-# Shared read-only geometry tables (built once from the W01/W02 modules; the
+# Shared read-only geometry tables (built once from the board and feature modules; the
 # compiled kernels index them as globals — Numba freezes the array objects).
 # ---------------------------------------------------------------------------
 

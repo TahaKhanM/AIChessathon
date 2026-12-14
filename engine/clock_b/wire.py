@@ -1,8 +1,4 @@
-"""Install the clock_b allocator on a live ``engine.agent_rx.Agent``.
-
-FIX-RXAGENT owns packaging/RSS; this race owns the clock. The one-line
-wiring is ``attach(agent)``. ``engine.search`` is not modified.
-"""
+"""Install the measured time allocator on an existing agent."""
 
 from __future__ import annotations
 

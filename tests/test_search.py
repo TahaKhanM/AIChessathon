@@ -1,9 +1,4 @@
-"""Search tests and the W03 gates: abort replay, terminal adjudication,
-TT sweep, fallback. Spec §§3.2-3.4, gate list per work order.
-
-Gate tests are deliberately sized for evidence: ABORT_TRIALS >= 10,000
-randomized abort points and TERMINAL_CASES >= 50,000 referee comparisons.
-"""
+"""Search correctness, abort replay, referee comparisons and cache reuse."""
 
 from __future__ import annotations
 
@@ -392,16 +387,24 @@ def test_unwind_margin_is_measured() -> None:
     """The shipped margin must dominate the real unwind tail."""
     gs = GameState.from_fen(KIWI)
     buf = [0] * MAX_MOVES
-    n = generate_legal(gs.board, buf)
+    line = []
+    for _ in range(24):
+        if not generate_legal(gs.board, buf):
+            break
+        line.append(buf[0])
+        gs.board.make(buf[0])
+    for _ in line:
+        gs.board.unmake()
 
     def unwind_once() -> None:
-        for i in range(min(n, 24)):
-            gs.board.make(buf[i])
-        for _ in range(min(n, 24)):
+        for move in line:
+            gs.board.make(move)
+        for _ in line:
             gs.board.unmake()
 
     worst = measure_unwind_ns(unwind_once, reps=32)
-    assert worst < DEFAULT_UNWIND_MARGIN_NS  # 8ms dwarfs a full-root unwind
+    assert gs.board.to_fen() == KIWI
+    assert 0 < worst < DEFAULT_UNWIND_MARGIN_NS
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +429,7 @@ def test_abort_replay_gate() -> None:
     and the TT interpretation in a state fit for the next turn."""
     rng = random.Random(0xA10)
     s = _searcher(mib=4)
-    # Accumulator-sync surrogate: a W05 accumulator subscribes to these
+    # Accumulator-sync surrogate: an accumulator subscribes to these
     # callbacks; net balance must return to zero after ANY abort.
     sync = {"depth": 0, "imbalance_seen": 0}
 

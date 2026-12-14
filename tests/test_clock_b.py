@@ -27,7 +27,7 @@ START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 
 def test_horizon_is_not_three_hundred_moves() -> None:
-    """R16: ply 12 of the English smoke had est_moves=294. That is the bug."""
+    """The absolute ply cap is a poor estimate of remaining moves."""
     for ply in (0, 12, 20, 40):
         est = estimated_moves_to_go(ply)
         assert MTG_FLOOR <= est <= MTG_CAP, (ply, est)
@@ -45,7 +45,7 @@ def test_remaining_moves_is_nonincreasing() -> None:
 
 
 def test_opening_hard_is_seconds_not_subsecond() -> None:
-    """R16 measured hard_ms≈782. A real share of 120 s is several seconds."""
+    """The opening should receive several seconds of a 120 s budget."""
     alloc = SoftAllocator().allocate(120_000, 500, 12)
     hard_ms = alloc.hard_ns / 1e6
     soft_ms = alloc.soft_ns / 1e6
@@ -178,17 +178,24 @@ def test_hard_deadline_ns_subtracts_unwind_and_not_increment() -> None:
 def test_unwind_margin_dominates_measured_tail() -> None:
     gs = GameState.from_fen(START)
     buf = [0] * 256
-    n = generate_legal(gs.board, buf)
+    line = []
+    for _ in range(16):
+        if not generate_legal(gs.board, buf):
+            break
+        line.append(buf[0])
+        gs.board.make(buf[0])
+    for _ in line:
+        gs.board.unmake()
 
     def unwind_once() -> None:
-        k = min(n, 16)
-        for i in range(k):
-            gs.board.make(buf[i])
-        for _ in range(k):
+        for move in line:
+            gs.board.make(move)
+        for _ in line:
             gs.board.unmake()
 
     worst = measure_unwind_ns(unwind_once, reps=24)
-    assert worst < 8_000_000
+    assert gs.board.to_fen() == START
+    assert 0 < worst < 8_000_000
 
 
 def test_compiled_clock_is_monotonic() -> None:
