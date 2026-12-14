@@ -1,7 +1,6 @@
 {
   "name": "RX-FINAL F512-EF-K12-16/32",
   "status": "untrained reference build specification",
-  "release_selection": "Select a single fully trained, tuned, qualified complete package; challengers are mandatory experiments, not simultaneously active runtime models.",
   "deployment": {
     "python": "3.12",
     "core_count": 1,
@@ -16,22 +15,6 @@
     "network": false,
     "gpu": false,
     "opponent_turn_suspended": true
-  },
-  "search": {
-    "family": "original Numba iterative-deepening PVS",
-    "tt_default_mib": 128,
-    "tt_sweep_mib": [
-      64,
-      128,
-      256,
-      512
-    ],
-    "neural_leaf_functions": 1,
-    "learned_ordering_default": false,
-    "root_transformer_default": false,
-    "dynamic_contempt_default": false,
-    "hard_clock": "monotonic wall time",
-    "score_context": "raw eval, corrections, bound/depth, model/utility version, rule50/horizon and history qualification are separate"
   },
   "features": {
     "perspectives": 2,
@@ -141,8 +124,7 @@
       "coefficient_abs_limit": 31,
       "lossless_storage_bits": 6,
       "max_active_bound": 120,
-      "definition": "96 relative-color pawn identities on ranks 2..7; unordered pairs on distinct physical squares; file distance <=1; dense map ordered by b*(b-1)//2+a",
-      "not_claimed_identical_to_every_upstream_PP_encoding": true
+      "definition": "96 relative-color pawn identities on ranks 2..7; unordered pairs on distinct physical squares; file distance <=1; dense map ordered by b*(b-1)//2+a"
     },
     "bias": {
       "runtime_dtype": "int16",
@@ -152,7 +134,6 @@
     "accumulator": {
       "dtype": "int16",
       "proven_abs_bound": 30048,
-      "int32_unconstrained_challenger": true,
       "fold_before_range_check": true,
       "intermediate_update_safety_required": true
     }
@@ -253,22 +234,6 @@
       "tablebases"
     ]
   },
-  "reference_packed_package_reservations": {
-    "evaluator_bytes": 33500000,
-    "source_and_notices_bytes": 1500000,
-    "book_bytes_up_to": 10000000,
-    "dependency_closed_tablebase_bytes_up_to": 4000000,
-    "total_reserved_bytes": 49000000,
-    "unreserved_margin_bytes": 1000000,
-    "actual_asset_allocation_requires_games": true
-  },
-  "reference_raw_fallback_reservations": {
-    "evaluator_bytes": 42000000,
-    "source_bytes": 1500000,
-    "book_bytes_up_to": 4000000,
-    "tablebase_bytes_up_to": 2000000,
-    "total_reserved_bytes": 49500000
-  },
   "principal_challengers": [
     {
       "name": "F384 dense early",
@@ -282,15 +247,7 @@
         "transform_bias_bytes": 768,
         "psqt_bytes": 147488,
         "numeric_payload_bytes": 30825888,
-        "scalar_dense_head_macs": 7264,
-        "excludes": [
-          "header",
-          "alignment",
-          "optional encoder maps",
-          "source",
-          "book",
-          "tablebases"
-        ]
+        "scalar_dense_head_macs": 7264
       },
       "accounting_packed": {
         "psq_bytes": 3981312,
@@ -302,15 +259,7 @@
         "transform_bias_bytes": 768,
         "psqt_bytes": 147488,
         "numeric_payload_bytes": 24715680,
-        "scalar_dense_head_macs": 7264,
-        "excludes": [
-          "header",
-          "alignment",
-          "optional encoder maps",
-          "source",
-          "book",
-          "tablebases"
-        ]
+        "scalar_dense_head_macs": 7264
       }
     },
     {
@@ -325,15 +274,7 @@
         "transform_bias_bytes": 1280,
         "psqt_bytes": 147488,
         "numeric_payload_bytes": 51269536,
-        "scalar_dense_head_macs": 11360,
-        "excludes": [
-          "header",
-          "alignment",
-          "optional encoder maps",
-          "source",
-          "book",
-          "tablebases"
-        ]
+        "scalar_dense_head_macs": 11360
       },
       "accounting_packed": {
         "psq_bytes": 6635520,
@@ -345,15 +286,7 @@
         "transform_bias_bytes": 1280,
         "psqt_bytes": 147488,
         "numeric_payload_bytes": 41085856,
-        "scalar_dense_head_macs": 11360,
-        "excludes": [
-          "header",
-          "alignment",
-          "optional encoder maps",
-          "source",
-          "book",
-          "tablebases"
-        ]
+        "scalar_dense_head_macs": 11360
       }
     },
     {
@@ -368,15 +301,7 @@
         "transform_bias_bytes": 1536,
         "psqt_bytes": 147488,
         "numeric_payload_bytes": 61491360,
-        "scalar_dense_head_macs": 13408,
-        "excludes": [
-          "header",
-          "alignment",
-          "optional encoder maps",
-          "source",
-          "book",
-          "tablebases"
-        ]
+        "scalar_dense_head_macs": 13408
       },
       "accounting_packed": {
         "psq_bytes": 7962624,
@@ -388,17 +313,8 @@
         "transform_bias_bytes": 1536,
         "psqt_bytes": 147488,
         "numeric_payload_bytes": 49270944,
-        "scalar_dense_head_macs": 13408,
-        "excludes": [
-          "header",
-          "alignment",
-          "optional encoder maps",
-          "source",
-          "book",
-          "tablebases"
-        ]
-      },
-      "note": "packed bounded profile still exceeds 50M after ordinary source allocation"
+        "scalar_dense_head_macs": 13408
+      }
     },
     {
       "name": "F768 learned int4 threat, exact9bit PSQ and6bit PP",
@@ -412,17 +328,8 @@
         "transform_bias_bytes": 1536,
         "psqt_bytes": 147488,
         "numeric_payload_bytes": 32046240,
-        "scalar_dense_head_macs": 13408,
-        "excludes": [
-          "header",
-          "alignment",
-          "optional encoder maps",
-          "source",
-          "book",
-          "tablebases"
-        ]
-      },
-      "note": "int4 is a lossy/QAT-trained representation; branch scale metadata excluded and must be counted"
+        "scalar_dense_head_macs": 13408
+      }
     },
     {
       "name": "B768 blocked early",
@@ -439,15 +346,7 @@
         "transform_bias_bytes": 1536,
         "psqt_bytes": 147488,
         "numeric_payload_bytes": 23274048,
-        "scalar_dense_head_macs": 13408,
-        "excludes": [
-          "header",
-          "alignment",
-          "optional encoder maps",
-          "source",
-          "book",
-          "tablebases"
-        ]
+        "scalar_dense_head_macs": 13408
       },
       "accounting_packed": {
         "psq_bytes": 7962624,
@@ -459,21 +358,8 @@
         "transform_bias_bytes": 1536,
         "psqt_bytes": 147488,
         "numeric_payload_bytes": 15838272,
-        "scalar_dense_head_macs": 13408,
-        "excludes": [
-          "header",
-          "alignment",
-          "optional encoder maps",
-          "source",
-          "book",
-          "tablebases"
-        ]
-      },
-      "note": "new hypothesis, not trained or measured"
-    },
-    {
-      "name": "prior H1024 R128 P64 late fusion",
-      "role": "matched-data, adequately converged control with its own exact encoder and head"
+        "scalar_dense_head_macs": 13408
+      }
     }
   ]
 }
