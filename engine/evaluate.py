@@ -1,12 +1,6 @@
 """Integer kernels, refresh caches, scalar outputs.
 
-W05 — full-fusion incremental accumulator and integer kernels for the
-F512-EF-K12-16/32 reference evaluator (docs/architecture.md
-sections 4.2, 4.4, 4.5).
-
-The canonical feature encoders live in ``engine/features.py`` (work package
-W02).  All index LUTs here are *derived from* that module's canonical tables
-(imported at module load) so the two implementations cannot drift:
+F512-EF-K12 uses the row maps in engine.features.
 
 - PSQ rows: ``768 * king_bucket + 384 * relative_color + 64 * piece_type +
   oriented_square`` — ``features.psq_index``.
@@ -20,7 +14,7 @@ W02).  All index LUTs here are *derived from* that module's canonical tables
   on ranks 2-7, file distance <= 1, dense rows ordered by
   ``b*(b-1)//2 + a``.
 
-Layer structure per spec section 4.2:
+Layer structure
 
     acc[persp][512] (int16, proven |.| <= 30048)
         -> paired transform: clip halves to [0,255], widen, a*b >> 9
@@ -984,7 +978,7 @@ class EvalWeights:
         w.bias = i16(CHANNELS, BIAS_COEF_MAX)
         w.w1 = i8((HEAD_STACKS, L1_OUT, HEAD_IN), 127)
         w.w2 = i8((HEAD_STACKS, L2_OUT, L1_ACT), 127)
-        # FR1/FR4: the head's OUTPUT layer is drawn small so the deployed
+        # The head's output layer is drawn small so the deployed
         # leaf transform (raw*275 >> 8, clamp ±27951) lands in-band for a
         # large fraction of random-weight positions.  Full-range w3/b3
         # saturate the clamp on ~every position — ref-vs-opt scalar parity
@@ -1043,7 +1037,7 @@ class EvalWeights:
 # Accumulator application kernels (removals before additions, int16 safe)
 # ============================================================================
 #
-# FR1-F3: the accumulator lane is int32 scratch, not int16.  These kernels
+# The accumulator lane is int32 scratch, not int16.  These kernels
 # are signature-pinned to ``int32[:]`` accumulators so a caller can NEVER
 # pass the int16 storage array: numba raises TypeError at dispatch instead
 # of silently wrapping past 32,767.  Callers own the int16 narrow, gated

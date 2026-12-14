@@ -1,17 +1,4 @@
-"""W05 gates: integer-kernel parity, incremental-vs-refresh differential,
-dirty-capacity checks, measured-cost reporting, int16 bound assertions.
-
-Gates (per work-package contract):
- 1. reference vs optimized kernels agree EXACTLY on >=100,000 random
-    positions and >=200 complete games played move by move.
- 2. incremental delta state equals full-refresh state after >=1,000,000
-    random legal moves incl. promotions, castling, en passant, captures.
- 3. dirty-feature capacity checked for additions AND removals; a shrunk
-    capacity must produce a failing check.
- 4. separate measurements: geometry time, rows touched, bytes loaded,
-    accumulator update time, refresh fraction, head cost; 9,312 MACs.
- 5. no int16 overflow under the bound proof; assertion build checks it.
-"""
+"""Incremental and full evaluation, arithmetic bounds and operation costs."""
 
 from __future__ import annotations
 
@@ -111,7 +98,7 @@ def test_contract_constants():
     assert nc["square_activation_shift"] == E.SQUARE_SHIFT
     heads = spec["head"]
     assert heads["material_stacks"] == E.HEAD_STACKS
-    # FR1: the head-selection contract must be pinned verbatim — not just
+    # The head-selection contract must be pinned verbatim — not just
     # the stack count.
     assert heads["selection"] == "min(7,max(0,(piece_count-2)//4))"
     assert heads["input_count"] == E.HEAD_IN
@@ -532,7 +519,7 @@ def test_measured_costs():
     pushes = evals  # one push per eval in this workload
     refresh_frac = st.stat_refresh_full / max(1, evals * 2)
     lines = [
-        f"W05 measured-cost table (workload: {n_games} games, {evals} evals)",
+        f"Evaluator costs (workload: {n_games} games, {evals} evals)",
         "| metric | value |",
         "| --- | --- |",
         f"| geometry (dirties) per move | {st.stat_geometry_ns / 1e3 / max(1, pushes):.1f} us |",
@@ -591,7 +578,7 @@ def test_int16_bound_worst_case():
     fabricated full-size feature set must land exactly at the proven bound.
     The production lane is an int32 scratch peak-gated before the int16
     store — this test exercises THAT contract, and proves the shared
-    kernels refuse an int16 accumulator outright (the FR1 silent-wrap
+    kernels refuse an int16 accumulator outright (the old silent-wrap
     calling convention cannot compile)."""
     w = E.EvalWeights()
     w.psq_w = np.full((E.PSQ_ROWS, E.CHANNELS), E.PSQ_COEF_MAX, np.int16)
@@ -615,7 +602,7 @@ def test_int16_bound_worst_case():
     acc16 = acc32.astype(np.int16)  # the narrow is safe HERE
     assert acc16[0] == expect  # 30048 < 32767
 
-    # FR1-F3 kernel guard: an int16 accumulator must be refused at
+    # Kernel guard: an int16 accumulator must be refused at
     # dispatch — the pre-fix kernel accepted it and wrapped silently.
     bad = w.bias.copy()
     assert bad.dtype == np.int16

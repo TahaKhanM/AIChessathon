@@ -1,14 +1,4 @@
-"""PGN source adapter: real games -> typed rx-final-1 records.
-
-Each visited position becomes one record carrying a ``game_outcome``
-observation (u, one-hot WDL and the PGN termination preserved as
-provenance), plus parent/child trajectory links.  No searched/action labels
-are fabricated — a PGN supplies outcome supervision only.
-
-The adapter is the reference for W06 source adapters (binpack relabels,
-teacher searches): those must emit the same record contract with their own
-``decoder_revision``, teacher manifest ids and provenance.
-"""
+"""Extract outcome labels and parent links from PGN main lines."""
 
 from __future__ import annotations
 
@@ -66,11 +56,6 @@ def extract_pgn_bytes(
         if max_games is not None and n_games > max_games:
             break
         gid = _game_id(game, f"{corpus}:game-{n_games}")
-        # Variant discipline (FIX-DATA-2): every declared variant is either
-        # honoured (parsed under its own rules) or rejected loudly — never
-        # silently parsed as orthodox.  python-chess itself raises on
-        # unknown variants (e.g. DFRC) inside read_game/board(); anything
-        # else non-standard is rejected here.
         vraw = game.headers.get("Variant", "Standard")
         vlow = vraw.lower()
         if vlow in ("standard", "normal", "chess", "", "from position"):
@@ -104,6 +89,8 @@ def extract_pgn_bytes(
                         "start FEN is not orthodox chess (DFRC/FRC?), "
                         "refusing to parse it as standard"
                     )
+        if game.errors:
+            raise ValueError(f"{gid}: incomplete PGN main line: {game.errors[0]}")
         start_fen = start.fen()
         result = game.headers.get("Result", "*")
         termination = game.headers.get("Termination")

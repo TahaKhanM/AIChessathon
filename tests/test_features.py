@@ -1,4 +1,4 @@
-"""W02 canonical feature schema: row counts, pinned FullThreats parity,
+"""feature schema: row counts, pinned FullThreats parity,
 compact pawn-pair map, early-fused accumulator and integer contract."""
 
 from __future__ import annotations

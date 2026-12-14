@@ -2,12 +2,6 @@
 
 F512-EF-K12 reference: 9,216 PSQ rows, 59,808 FullThreats rows, 1,488
 compact pawn-pair rows, non-uniform K12 king buckets, two perspectives.
-Demand-driven materialization; delta replay / refresh-cache / full refresh
-chosen by measured cost. See docs/architecture.md section 4.
-
-This module is the ONE canonical feature schema shared by data extraction,
-training, the scalar integer reference and the Numba export (spec 10.1).
-All index maps are generated here from the pinned definitions:
 
 - PSQ rows: 12 non-uniform king buckets x 2 relative colours x 6 piece
   types x 64 oriented squares. Bucket map adopted from the inspected
@@ -29,7 +23,7 @@ rank-flipped for the black perspective (``sq ^ 56``), then file-mirrored
 when the perspective's own king sits on files e-h (``sq ^ 7``). Piece
 colours are XORed by the perspective, so relative colour 0 is always "own".
 
-The int16 accumulator contract (spec 4.4) is enforced here: coefficient
+The int16 accumulator contract is enforced here: coefficient
 bounds are checked on *folded* tables, updates remove before adding with
 widened int32 intermediates, and every intermediate state is asserted
 against the proven 30,048 envelope / int16 storage bound.
@@ -97,7 +91,7 @@ ACCUMULATOR_ABS_BOUND = (
 )
 INT16_MAX = 32767
 
-# Paired transform / head numeric contract (spec 4.2, numeric_contract).
+# Paired transform / head numeric contract.
 FT_OPERAND_CLIP = (0, 255)
 PAIRED_PRODUCT_SHIFT = 9
 PAIRED_PRODUCT_MAX = 127
@@ -484,7 +478,7 @@ def fold_factorized(terms: list[np.ndarray], abs_limit: int, dtype) -> np.ndarra
     """Sum factorized weight terms and enforce the bound AFTER folding.
 
     Coefficient limits apply to the folded result, never to unfactorized
-    factors (spec 4.4: 'Apply bounds after factorized weights are folded').
+    factors.
     """
     if not terms:
         raise FeatureContractError("no factor terms to fold")

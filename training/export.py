@@ -1,34 +1,7 @@
-"""Versioned model export: the canonical deployed RXF1 container.
+"""Fold sparse feature tables and export a hash-checked RXF1 container.
 
-As of the FIX-CONTRACT unification there is ONE RXF1 dialect: the
-``engine.model_io`` container (magic "RXF1", versioned header, meta JSON,
-packed sections, SHA-256).  ``write_export`` emits exactly that container,
-so a produced artifact loads through ``model_io.read_model`` ->
-``EvalWeights.from_model`` -> the production evaluator with no shim.
-
-``read_export`` remains dialect-tolerant: it decodes the canonical
-container first and falls back to the pre-unification trainer layout
-(``"RXF1" + u16 version + u32 header-len + JSON header + payload +
-sha256 trailer``, sections in ``psq|thr|pp|ft_b|...`` order) so the
-already-written audit artifacts stay readable.  The legacy format is
-READ-ONLY — nothing writes it any more.
-
-Canonical payload (model_io SECTIONS order, 9/7/6-bit packed + raw):
-    bias   int16  [512]
-    psq    packed signed 9-bit  [9216*512]
-    thr    packed signed 7-bit  [59808*512]
-    pp     packed signed 6-bit  [1488*512]
-    head_w1 int8  [8,512,16]  ([in][out]; transposed vs IntegerModel)
-    head_b1 int32 [8,16]
-    head_w2 int8  [8,32,32]
-    head_b2 int32 [8,32]
-    head_w3 int8  [8,96,4]
-    head_b3 int32 [8,4]
-    psqt_w int16  [9216,8]
-    psqt_b int32  [8]
-
-Total numeric payload for the reference config must equal the authoritative
-``reference_packed_accounting.numeric_payload_bytes`` = 32,900,768.
+Training stores dense weights by output. The runtime format stores them by
+input, so each matrix is transposed once in each direction.
 """
 
 from __future__ import annotations
@@ -43,40 +16,19 @@ from typing import TYPE_CHECKING
 
 from engine.model_io import (
     HEADER_BYTES,
-    ModelFormatError,
     read_model,
     write_model,
+    unpack_signed,
 )
 from training.feature_spec import SPEC, FeatureSpec
 from training.int_eval import IntegerModel
-from training.packing import unpack_signed_array
+from training.model import fq
 
 if TYPE_CHECKING:
     from training.features import FeatureEncoder
 
 MAGIC = b"RXF1"
 EXPORT_VERSION = 1
-
-# Numeric payload size — asserted by the gates; both dialects pack the same
-# section bytes, only the order/head orientation differ.
-PACKED_PAYLOAD_BYTES = 32_900_768
-
-# (name, dtype, bits-or-None-for-packed) — LEGACY trainer order, kept only so
-# read-side can describe old artifacts.
-SECTION_ORDER = [
-    ("psq", "packed", 9),
-    ("thr", "packed", 7),
-    ("pp", "packed", 6),
-    ("ft_b", "int16", None),
-    ("w1", "int8", None),
-    ("b1", "int32", None),
-    ("w2", "int8", None),
-    ("b2", "int32", None),
-    ("w3", "int8", None),
-    ("b3", "int32", None),
-    ("psqt_w", "int16", None),
-    ("psqt_b", "int32", None),
-]
 
 
 def integerize(
@@ -96,14 +48,13 @@ def integerize(
         "pp": spec.pawn_pairs.coefficient_abs_limit,
     }
 
-    def fq_i(x: np.ndarray, limit: int) -> np.ndarray:
-        return np.clip(np.floor(x + 0.5), -limit, limit)
-
     def fold_rows(wkey: str, fkey: str, row_to_fac: np.ndarray, limit: int) -> np.ndarray:
-        w = params[wkey].astype(np.float64)
+        # Add in the same dtype as the training pass. Promoting to float64
+        # before addition can move a coefficient across a half-integer.
+        w = params[wkey]
         if factorized:
-            w = w + params[fkey][row_to_fac].astype(np.float64)
-        return fq_i(w, limit)
+            w = w + params[fkey][row_to_fac]
+        return fq(w, limit)
 
     psq = fold_rows("psq_w", "psq_fac", enc.psq_row_to_fac, lim["psq"]).astype(np.int16)
     thr = fold_rows("thr_w", "thr_fac", enc.thr_row_to_fac, lim["thr"]).astype(np.int8)
@@ -112,15 +63,15 @@ def integerize(
         psq_w=psq,
         thr_w=thr,
         pp_w=pp,
-        ft_b=fq_i(params["ft_b"], spec.bias_limit).astype(np.int16),
-        w1=fq_i(params["w1"], 127).astype(np.int8),
-        b1=fq_i(params["b1"], 2**31 - 1).astype(np.int32),
-        w2=fq_i(params["w2"], 127).astype(np.int8),
-        b2=fq_i(params["b2"], 2**31 - 1).astype(np.int32),
-        w3=fq_i(params["w3"], 127).astype(np.int8),
-        b3=fq_i(params["b3"], 2**31 - 1).astype(np.int32),
-        psqt_w=fq_i(params["psqt_w"], spec.psqt_abs_limit).astype(np.int16),
-        psqt_b=fq_i(params["psqt_b"], 2**31 - 1).astype(np.int32),
+        ft_b=fq(params["ft_b"], spec.bias_limit).astype(np.int16),
+        w1=fq(params["w1"], 127).astype(np.int8),
+        b1=fq(params["b1"], 2**31 - 1).astype(np.int32),
+        w2=fq(params["w2"], 127).astype(np.int8),
+        b2=fq(params["b2"], 2**31 - 1).astype(np.int32),
+        w3=fq(params["w3"], 127).astype(np.int8),
+        b3=fq(params["b3"], 2**31 - 1).astype(np.int32),
+        psqt_w=fq(params["psqt_w"], spec.psqt_abs_limit).astype(np.int16),
+        psqt_b=fq(params["psqt_b"], 2**31 - 1).astype(np.int32),
     )
     return out
 
@@ -224,18 +175,17 @@ def read_export(path: str) -> tuple[dict, IntegerModel]:
 
 
 def read_export_bytes(blob: bytes) -> tuple[dict, IntegerModel]:
-    """Parse an RXF1 blob of either dialect.
-
-    Canonical containers decode through ``model_io.read_model`` (hash- and
-    range-checked); anything else is tried as the legacy trainer layout.
-    The returned header dict carries the keys consumers rely on —
-    ``feature_schema_id``, ``model_name``, ``numeric``, ``payload_sha256``,
-    ``meta`` — plus ``container`` ("canonical" | "legacy").
-    """
-    try:
-        d = read_model(blob)
-    except (ModelFormatError, ValueError, KeyError, IndexError, TypeError, struct.error):
+    """Decode a runtime container or a legacy trainer export."""
+    # The legacy layout starts with the length of a JSON object at byte
+    # six. A corrupt canonical model must retain its original error.
+    if (
+        len(blob) >= 11
+        and blob[:4] == MAGIC
+        and blob[10:11] == b"{"
+        and blob[6:8] not in (b"\x00\x00", b"\x01\x00")
+    ):
         return _read_export_bytes_legacy(blob)
+    d = read_model(blob)
     meta = d.get("_meta", {})
     meta_len = len(json.dumps(meta, sort_keys=True).encode())
     payload = blob[HEADER_BYTES + meta_len :]
@@ -262,7 +212,7 @@ def read_export_bytes(blob: bytes) -> tuple[dict, IntegerModel]:
 
 def _read_export_bytes_legacy(blob: bytes) -> tuple[dict, IntegerModel]:
     """Pre-unification container: "RXF1" + u16 + u32 hlen + JSON + payload
-    + sha256 trailer, sections in ``SECTION_ORDER`` ([out][in] heads)."""
+    + sha256 trailer, heads are stored as [out][in]."""
     if blob[:4] != MAGIC:
         raise ValueError("bad magic")
     version, hlen = struct.unpack("<HI", blob[4:10])
@@ -278,7 +228,7 @@ def _read_export_bytes_legacy(blob: bytes) -> tuple[dict, IntegerModel]:
         sec = payload[s["offset"] : s["offset"] + s["bytes"]]
         if s["kind"] == "packed":
             count = int(np.prod(s["shape"]))
-            a = unpack_signed_array(sec, count, s["bits"])
+            a = unpack_signed(sec, count, s["bits"])
             dtype = {"psq": np.int16, "thr": np.int8, "pp": np.int8}[s["name"]]
             arrs[s["name"]] = a.astype(dtype).reshape(s["shape"])
         else:

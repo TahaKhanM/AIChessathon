@@ -1,23 +1,8 @@
-"""Reference trainer for F512-EF-K12-16/32 with exact-arithmetic fake quant.
+"""Quantization-aware F512 training with straight-through gradients.
 
-Design: every trainable tensor is stored float32, but the forward pass uses
-``fq(w) = clip(floor(w + 1/2), -L, +L)`` on the *folded* coefficients
-(base + factorizer row), so the effective weights are integer-valued and
-bounded for the whole run — quantization is present from step 0, not bolted
-on (spec 10.2 Stage D requirement, honoured early).  All activation
-arithmetic uses the deployed floor-shift semantics on integer-valued
-operands; feature/paired-product math is exact in float32 (< 2^24) and the
-head runs in float64 because the deployed square activation takes the
-*unclipped* shifted affine (|x| up to ~33M, x*x needs > float32 mantissa),
-so the float model and the integer model agree *exactly* by construction.
-
-Gradients use straight-through estimators: round/clip on weights pass
-gradients, activation clips mask gradients outside the active range, and
-the floor shifts keep their true linearized scale (1/2^s), so the training
-objective is the linearization of the actual deployed function.
-
-This reference implementation anchors export/runtime parity. It is retained
-for numerical verification; no new release-model training is required.
+The sparse tables use float32 master weights. Round and clip the sum of
+each base row and its factor before accumulation. The head uses float64
+to represent the integer square of an unclipped, shifted affine result.
 """
 
 from __future__ import annotations
@@ -39,26 +24,8 @@ CLIP = np.clip
 # multiply to < 512. This constant is the standard NNUE remedy.
 FT_BIAS_INIT = 128.0
 
-# --------------------------------------------------------------------------
-# QAT learning rate — DERIVED from the quantization step (FR1-F5, FR2-B1).
-#
-# The fq grid step is one integer cell: QAT_GRID_STEP = 1.0.
-#
-# AdamW's update is lr * (m̂ / (√v̂ + eps)): the direction m̂/√v̂ is bounded in
-# [-1, 1] and is INVARIANT to scaling all gradients by a constant — so the
-# summed-over-batch gradient does NOT multiply the step by B, and no 1/B
-# term belongs in the formula.  (The per-record sum matters upstream for
-# the loss, not for the Adam step size.)  What remains is the grid:
-#
-#   * fake-quant is live every step — a persistent gradient direction must
-#     move a weight by ~Δ_q within O(10) coherent steps or rounding pins it;
-#   * stability — one step must stay well under a cell or the weight
-#     oscillates across rounding boundaries and channels saturate.
-#
-# Both constraints land on the same scale: lr = Δ_q / S for S ≈ 10 steps
-# to cross one cell.  The measured band (learn_probe, batch 512) confirms
-# the derivation: lr ∈ [0.05, 0.15] learns, 0.4 saturates channels, and
-# 4e-4 (the pre-fix default) was ~250x under the grid scale — dead.
+# A persistent AdamW update should cross a rounding boundary in a few
+# steps. This is a scale heuristic, not a bound on an adaptive update.
 QAT_GRID_STEP = 1.0  # the fq integer grid cell
 QAT_STEPS_PER_CELL = 10.0  # coherent-gradient steps to cross one cell
 LR_QAT = QAT_GRID_STEP / QAT_STEPS_PER_CELL  # = 0.1
@@ -88,6 +55,9 @@ def material_psqt_table(spec: FeatureSpec, pawn_cp: float = 100.0) -> np.ndarray
 
 def fq(w: np.ndarray, limit: int) -> np.ndarray:
     """Fake-quant to the bounded integer grid (floor(x+1/2) rounding)."""
+    if limit >= 2**24:
+        # float32 rounds INT32_MAX up to 2**31, which cannot be exported.
+        w = w.astype(np.float64, copy=False)
     return CLIP(np.floor(w + 0.5), -limit, limit)
 
 
@@ -133,7 +103,7 @@ def default_params(
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-x))
+    return np.exp(-np.logaddexp(0.0, -x))
 
 
 @dataclass
@@ -146,7 +116,6 @@ class LossWeights:
     quant_reg: float = 0.0  # pull-to-grid penalty; 0 = pure STE
     weight_decay: float = 0.0
     bound_softplus_beta: float = 1.0
-    rank_margin: float = 0.02
     rank_temperature: float = 0.05
 
 
@@ -195,13 +164,6 @@ class F512Model:
         self.step_count = 0
 
     # -- forward ---------------------------------------------------------------
-    def _folded(
-        self, base: np.ndarray, fac: np.ndarray, fac_rows: np.ndarray, limit: int
-    ) -> np.ndarray:
-        if self.factorized:
-            return fq(base + fac[fac_rows], limit)
-        return fq(base, limit)
-
     def forward(self, batch: Batch, need_grad: bool = False) -> dict:
         """Returns per-sample scalar (int-valued float) + wdl logits + caches."""
         spec = self.spec
@@ -351,132 +313,91 @@ class F512Model:
 
     # -- losses -----------------------------------------------------------------
     def losses(self, fwd: dict, batch: Batch, lw: LossWeights) -> tuple[float, dict]:
-        """Compute total loss + d(scalar)/d(wdl_logits) upstream grads."""
+        """Weighted means over observed labels and their logit derivatives."""
+        if lw.bound_softplus_beta <= 0 or lw.rank_temperature <= 0:
+            raise ValueError("loss temperatures must be positive")
         n = len(batch.enc)
-        spec = self.spec
-        scale = 2.0**-spec.numeric.scalar_u_log2_divisor
-        scalar = fwd["scalar"]
-        u_pred = _sigmoid(scalar * scale)
+        scale = 2.0**-self.spec.numeric.scalar_u_log2_divisor
+        z = fwd["scalar"] * scale
+        u = _sigmoid(z)
         logits = fwd["wdl_logits"] * scale
         logits = logits - logits.max(axis=1, keepdims=True)
-        e = np.exp(logits)
-        probs = e / e.sum(axis=1, keepdims=True)
-        u_wdl = probs[:, 0] + 0.5 * probs[:, 1]
+        log_probs = logits - np.log(np.exp(logits).sum(axis=1, keepdims=True))
+        probs = np.exp(log_probs)
+        outcomes = np.array([1.0, 0.5, 0.0])
+        u_wdl = probs @ outcomes
 
-        dscalar = np.zeros(n)
-        dlogits = np.zeros((n, 3))
-        # spec 9: every loss term needs a GENUINE target.  Consistency
-        # couples the scalar and WDL heads — it is only legitimate where a
-        # real WDL triple supervises that head; on scalar-only rows it
-        # would fabricate WDL signal from the scalar itself.
-        term_counts = {"value": 0, "bound": 0, "wdl": 0, "result": 0, "consistency": 0, "rank": 0}
-        term_loss = {
-            "value": 0.0,
-            "bound": 0.0,
-            "wdl": 0.0,
-            "result": 0.0,
-            "consistency": 0.0,
-            "rank": 0.0,
+        # Different channels can have different coverage. Use exactly the
+        # same denominator for the reported objective and its derivatives.
+        counts = {
+            "value": sum(bool(row) for row in batch.u_targets),
+            "bound": sum(map(len, batch.u_bounds)),
+            "wdl": sum(map(len, batch.wdl_targets)),
+            "result": sum(t is not None for t in batch.result_targets),
+            "consistency": sum(bool(row) for row in batch.wdl_targets),
+            "rank": len(batch.rank_pairs),
         }
-
+        weights = {
+            "value": lw.value,
+            "bound": lw.value,
+            "wdl": lw.wdl,
+            "result": lw.result,
+            "consistency": lw.consistency,
+            "rank": lw.rank,
+        }
+        coeff = {key: weight / max(1, counts[key]) for key, weight in weights.items()}
+        sums = dict.fromkeys(counts, 0.0)
+        dz = np.zeros(n)
+        dlogits = np.zeros((n, 3))
+        beta = lw.bound_softplus_beta
         for i in range(n):
-            # point value targets (calibrated value); mean within record
+            # Binary cross entropy is affine in the target. Multiple value
+            # labels on one record contribute their mean, with one vote.
             if batch.u_targets[i]:
-                grads, ls = [], []
-                for u_t in batch.u_targets[i]:
-                    ls.append(
-                        -(
-                            u_t * math.log(u_pred[i] + 1e-12)
-                            + (1 - u_t) * math.log(1 - u_pred[i] + 1e-12)
-                        )
-                    )
-                    grads.append(scale * (u_pred[i] - u_t))
-                term_loss["value"] += float(np.mean(ls))
-                dscalar[i] += float(np.mean(grads)) * lw.value
-                term_counts["value"] += 1
-            # bound targets: one-sided softplus in logit space
-            for lo, hi in batch.u_bounds[i]:
-                z = scalar[i] * scale
-                g = 0.0
-                ls = 0.0
-                beta = lw.bound_softplus_beta
-                if lo is not None:
-                    z_lo = math.log(lo + 1e-9) - math.log(1 - lo + 1e-9)
-                    ls += beta * math.log1p(math.exp((z_lo - z) / beta))
-                    g -= _sigmoid(np.float64((z_lo - z) / beta)) * scale
-                if hi is not None:
-                    z_hi = math.log(hi + 1e-9) - math.log(1 - hi + 1e-9)
-                    ls += beta * math.log1p(math.exp((z - z_hi) / beta))
-                    g += _sigmoid(np.float64((z - z_hi) / beta)) * scale
-                term_loss["bound"] += ls
-                dscalar[i] += g * lw.value
-                term_counts["bound"] += 1
-            for w in batch.wdl_targets[i]:
-                p = probs[i]
-                term_loss["wdl"] += float(
-                    -(
-                        w[0] * math.log(p[0] + 1e-12)
-                        + w[1] * math.log(p[1] + 1e-12)
-                        + w[2] * math.log(p[2] + 1e-12)
-                    )
-                )
-                dlogits[i] += (p - np.asarray(w)) * scale * lw.wdl
-                term_counts["wdl"] += 1
+                target = float(np.mean(batch.u_targets[i]))
+                sums["value"] += np.logaddexp(0.0, z[i]) - target * z[i]
+                dz[i] += coeff["value"] * (u[i] - target)
             if i < len(batch.result_targets) and batch.result_targets[i] is not None:
-                u_r = batch.result_targets[i]
-                term_loss["result"] += float(
-                    -(
-                        u_r * math.log(u_pred[i] + 1e-12)
-                        + (1 - u_r) * math.log(1 - u_pred[i] + 1e-12)
-                    )
-                )
-                dscalar[i] += scale * (u_pred[i] - u_r) * lw.result
-                term_counts["result"] += 1
+                target = batch.result_targets[i]
+                sums["result"] += np.logaddexp(0.0, z[i]) - target * z[i]
+                dz[i] += coeff["result"] * (u[i] - target)
 
-        # scalar/WDL consistency — only where a genuine WDL triple exists
-        # (spec 9).  On scalar-only rows the WDL head is unsupervised and
-        # this term would be the sole WDL signal, fabricated from the
-        # scalar it claims to check.
-        dlogits_consistency = np.zeros((n, 3))
-        for i in range(n):
-            if not batch.wdl_targets[i]:
-                continue
-            p = probs[i]
-            # exact jacobian of u_wdl = p_W + 0.5 p_D: ju_j = p_j (c_j - u)
-            cvec = np.array([1.0, 0.5, 0.0])
-            ju = p * (cvec - u_wdl[i])
-            d = u_pred[i] - u_wdl[i]
-            term_loss["consistency"] += float(d * d)
-            dscalar[i] += 2 * d * scale * u_pred[i] * (1 - u_pred[i]) * lw.consistency
-            dlogits_consistency[i] = -2 * d * lw.consistency * ju * scale
-            term_counts["consistency"] += 1
-        dlogits += dlogits_consistency
+            for lo, hi in batch.u_bounds[i]:
+                for bound, sign in ((lo, -1), (hi, 1)):
+                    if bound is None:
+                        continue
+                    threshold = math.log(bound + 1e-9) - math.log(1 - bound + 1e-9)
+                    excess = sign * (z[i] - threshold) / beta
+                    sums["bound"] += beta * np.logaddexp(0.0, excess)
+                    dz[i] += coeff["bound"] * sign * _sigmoid(excess)
 
-        # action-regret pairwise ranking (parent-POV action values): the model
-        # side compares 1-u_child on each sibling, teacher delta already in
-        # parent POV (built by the batch assembler).
+            for wdl in batch.wdl_targets[i]:
+                sums["wdl"] -= np.dot(wdl, log_probs[i])
+                dlogits[i] += coeff["wdl"] * (probs[i] - wdl)
+            if batch.wdl_targets[i]:
+                diff = u[i] - u_wdl[i]
+                sums["consistency"] += diff**2
+                g = 2 * coeff["consistency"] * diff
+                dz[i] += g * u[i] * (1 - u[i])
+                dlogits[i] -= g * probs[i] * (outcomes - u_wdl[i])
+
+        # The parent values a child position at 1 - u_child.
         tau = lw.rank_temperature
         for i, j, delta in batch.rank_pairs:
-            diff = (1.0 - u_pred[i]) - (1.0 - u_pred[j])  # parent POV
-            ls = math.log1p(math.exp(-delta * diff / tau)) * abs(delta)
-            term_loss["rank"] += ls
-            g = -delta * _sigmoid(np.float64(-delta * diff / tau)) / tau * abs(delta)
-            # diff = (1-u_i)-(1-u_j): d/dscalar_i = -s*u(1-u), d/dscalar_j = +
-            dscalar[i] -= g * scale * u_pred[i] * (1 - u_pred[i]) * lw.rank
-            dscalar[j] += g * scale * u_pred[j] * (1 - u_pred[j]) * lw.rank
-            term_counts["rank"] += 1
+            margin = delta * (u[i] - u[j]) / tau
+            sums["rank"] += abs(delta) * np.logaddexp(0.0, margin)
+            g = coeff["rank"] * abs(delta) * delta * _sigmoid(margin) / tau
+            dz[i] += g * u[i] * (1 - u[i])
+            dz[j] -= g * u[j] * (1 - u[j])
 
-        # normalise per-term by presented count
-        denom = {k: max(1, c) for k, c in term_counts.items()}
-        norm_loss = sum(term_loss[k] / denom[k] for k in term_loss)
-        grads = {
-            "dscalar": dscalar,
-            "dlogits": dlogits,
-            "norm_loss": norm_loss,
-            "term_loss": term_loss,
-            "term_counts": term_counts,
+        loss = float(sum(coeff[k] * sums[k] for k in sums))
+        return loss, {
+            "dscalar": dz * scale,
+            "dlogits": dlogits * scale,
+            "norm_loss": loss,
+            "term_loss": sums,
+            "term_counts": counts,
         }
-        return norm_loss, grads
 
     # -- backward ---------------------------------------------------------------
     def backward(self, fwd: dict, batch: Batch, grads: dict) -> dict[str, np.ndarray]:
@@ -503,7 +424,7 @@ class F512Model:
             m1 = spec.head.first_affine_outputs
             m2 = spec.head.second_affine_outputs
             hs = 1 << spec.numeric.hidden_affine_shift
-            # Deployed activation (features._hidden_activation / W05):
+            # Deployed activation:
             #   x = floor(z/64);  lin = clip(x,0,127);
             #   sq = clip(floor(x*x/128), 0,127) on the UNCLIPPED x.
             # STE masks: lin active on 0<x<127; sq active on 0<v<127 where
@@ -542,7 +463,8 @@ class F512Model:
             if len(r["rows"]):
                 d_elem = dacc[r["src"]]
                 g[wk] = self._collect(r["rows"], d_elem, spec.channels)
-                g[fk] = self._collect(r["frows"], d_elem, spec.channels)
+                if self.factorized:
+                    g[fk] = self._collect(r["frows"], d_elem, spec.channels)
             else:
                 g[wk] = g[fk] = None
         rp = ri["psqt"]

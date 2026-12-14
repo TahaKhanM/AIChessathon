@@ -5,9 +5,7 @@ Implements, for both perspectives:
 * PSQ rows (9,216): ``((bucket*2 + relcolour)*6 + pt)*64 + norm_sq`` where the
   king bucket comes from the non-uniform K12 map and ``norm_sq`` is the
   rank-flipped (black perspective), king-side-mirrored square.
-* FullThreats rows (59,808): the pinned Stockfish definition
-  (``training/reference/full_threats_59aae690.{h,cpp}``, blob sha1
-  ``ac4f79da58c983e1a46c989697428e4edf1abbdf`` per ``resources.json``):
+* FullThreats rows (59,808) follow Stockfish@59aae690.
   occupied-square threat relations, same-side protection included, kings
   never attacker or target, same-piece-type pairs encoded once
   (``from < to`` orientation suppressed).
@@ -20,9 +18,8 @@ export): PSQ drops bucket+mirror conditioning (768 rows), threats use the
 identity-orientation index (59,808 rows), pawn pairs drop rel-colour
 (372 rows).
 
-Only full materialization is implemented here; incremental deltas are
-W05/engine scope.  Everything is derived from ``training/feature_spec.SPEC``
-constants; the LUT constructions assert the authoritative row counts.
+Training encodes each position from scratch. The engine updates the same
+features incrementally.
 """
 
 from __future__ import annotations

@@ -1,21 +1,4 @@
-"""Single versioned feature/evaluator schema for RX-FINAL F512-EF-K12-16/32.
-
-This module is the ONE source of truth for the deployed feature contract.
-It generates the canonical schema artifact
-``training/schema/f512_ef_k12_16_32.v1.json`` whose sha256 prefix is the
-``schema_id`` recorded in checkpoints, exports and data manifests.
-
-Constants are *generated from* ``spec/RX_FINAL_PLAN/architecture.json`` (the
-authoritative packet); nothing here is restated from memory.  Encoders
-(``training/features.py``), the trainer (``training/model.py``), the integer
-evaluator (``training/int_eval.py``), the export writer
-(``training/export.py``) and the Numba runtime (``training/numba_rt.py``)
-are all generated from / validated against this schema.  The engine-side
-encoder ``engine/features.py`` consumes the same artifact.
-
-Spec references: docs/architecture.md section 4,
-spec/RX_FINAL_PLAN/architecture.json.
-"""
+"""Derive the F512 feature schema and its identifier from architecture.json."""
 
 from __future__ import annotations
 
@@ -29,10 +12,6 @@ ARCHITECTURE_JSON = os.path.join(REPO_ROOT, "spec", "RX_FINAL_PLAN", "architectu
 SCHEMA_DIR = os.path.join(REPO_ROOT, "training", "schema")
 SCHEMA_VERSION = "rx-final-2"
 
-# Deterministic source pin for the filtered-threat definition.  The
-# full_threats.{h,cpp} blobs at this revision are mirrored verbatim in
-# training/reference/ (git blob sha1 of the .cpp verified against
-# spec/RX_FINAL_PLAN/resources.json: ac4f79da58c983e1a46c989697428e4edf1abbdf).
 THREAT_SOURCE_PIN = (
     "official-stockfish/Stockfish@59aae690f91d6f69aac194f447d84b4a2c3be778:"
     "src/nnue/features/full_threats.{h,cpp}"
@@ -120,19 +99,14 @@ class FeatureSpec:
         return json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()
 
     def schema_dict(self) -> dict:
-        """The full schema as a dict: canonical fields + ``schema_id``.
-
-        FR2-B3: every producer that stamps a feature schema MUST derive it
-        here — never by loading a possibly-stale on-disk artifact.  The
-        JSON artifact is a *derived* copy (``write_artifact``), not the
-        source of truth."""
+        """Build the versioned artifact directly from the active schema."""
         return {"schema_id": self.schema_id, **json.loads(self.canonical_json())}
 
     def write_artifact(self, directory: str = SCHEMA_DIR) -> str:
         os.makedirs(directory, exist_ok=True)
         fname = f"f512_ef_k12_16_32.{self.schema_version}.json"
         path = os.path.join(directory, fname)
-        payload = {"schema_id": self.schema_id, **json.loads(self.canonical_json())}
+        payload = self.schema_dict()
         with open(path, "wb") as fh:
             fh.write(json.dumps(payload, indent=2, sort_keys=True).encode() + b"\n")
         return path
@@ -263,7 +237,7 @@ def sanity_check(spec: FeatureSpec) -> None:
     assert spec.psq.rows == spec.king_buckets * 2 * 6 * 64 == 9216
     assert spec.threats.rows == 59808
     assert spec.pawn_pairs.rows == 1488
-    # accumulator safety construction from spec section 4.4
+    # accumulator safety bound
     bound = (
         spec.psq.max_active_bound * spec.psq.coefficient_abs_limit
         + spec.threats.max_active_bound * spec.threats.coefficient_abs_limit
@@ -275,7 +249,7 @@ def sanity_check(spec: FeatureSpec) -> None:
         spec.head.first_activation_concat + spec.head.second_activation_concat
         == spec.head.skip_concat_outputs
     )
-    # packed byte accounting must equal the authoritative packet numbers
+    # packed byte accounting must equal the serialization contract
     packed = (
         (spec.psq.rows * spec.channels * spec.psq.storage_bits + 7) // 8
         + (spec.threats.rows * spec.channels * spec.threats.storage_bits + 7) // 8
