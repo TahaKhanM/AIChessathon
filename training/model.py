@@ -163,7 +163,6 @@ class F512Model:
         self.v = {k: np.zeros_like(v) for k, v in self.params.items()}
         self.step_count = 0
 
-    # -- forward ---------------------------------------------------------------
     def forward(self, batch: Batch, need_grad: bool = False) -> dict:
         """Returns per-sample scalar (int-valued float) + wdl logits + caches."""
         spec = self.spec
@@ -311,7 +310,6 @@ class F512Model:
         }
         return res
 
-    # -- losses -----------------------------------------------------------------
     def losses(self, fwd: dict, batch: Batch, lw: LossWeights) -> tuple[float, dict]:
         """Weighted means over observed labels and their logit derivatives."""
         if lw.bound_softplus_beta <= 0 or lw.rank_temperature <= 0:
@@ -399,7 +397,6 @@ class F512Model:
             "term_counts": counts,
         }
 
-    # -- backward ---------------------------------------------------------------
     def backward(self, fwd: dict, batch: Batch, grads: dict) -> dict[str, np.ndarray]:
         spec = self.spec
         n = len(batch.enc)

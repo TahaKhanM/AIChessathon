@@ -24,7 +24,7 @@ from engine.board import (
 from engine.movegen import generate_legal
 
 START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-ARCH_JSON = Path(__file__).resolve().parents[1] / "spec" / "RX_FINAL_PLAN" / "architecture.json"
+ARCH_JSON = Path(__file__).resolve().parents[1] / "training" / "architecture.json"
 
 
 def _clone(b: Board) -> Board:
@@ -62,9 +62,7 @@ def _rand_positions(rng: random.Random, n: int, seed_weights=None):
                 return
 
 
-# --------------------------------------------------------------------------
 # Contract constants vs architecture.json
-# --------------------------------------------------------------------------
 
 
 def test_contract_constants():
@@ -128,11 +126,6 @@ def test_pp_dense_map():
         (b * (b - 1) // 2 + a) for b in range(96) for a in range(b) if d[b * (b - 1) // 2 + a] >= 0
     ]
     assert order == sorted(order)
-
-
-# --------------------------------------------------------------------------
-# Gate 1: reference vs optimized kernel parity
-# --------------------------------------------------------------------------
 
 
 def test_kernel_parity_random_positions():
@@ -239,11 +232,6 @@ def test_kernel_parity_games():
             moves += 1
         games += 1
     print(f"\ngate1b: {games} games, {moves} move-by-move evals, exact parity")
-
-
-# --------------------------------------------------------------------------
-# Gate 2: incremental delta state == full refresh over >=1M random moves
-# --------------------------------------------------------------------------
 
 
 def test_incremental_million_moves():
@@ -355,11 +343,6 @@ def test_incremental_chooser_path():
         f"(hits={st.stat_refresh_cache_hit} diffs={st.stat_refresh_cache_diff} "
         f"misses={st.stat_refresh_miss})"
     )
-
-
-# --------------------------------------------------------------------------
-# Gate 3: dirty-feature capacity checks on adds AND removals
-# --------------------------------------------------------------------------
 
 
 def _forcing_position():
@@ -491,11 +474,6 @@ def test_threat_op_bound():
     print(f"\ngate3: worst threat ops over adversarial sample = {worst} (cap {E.THREAT_OP_CAP})")
 
 
-# --------------------------------------------------------------------------
-# Gate 4: measured operation costs + head MAC count
-# --------------------------------------------------------------------------
-
-
 def test_measured_costs():
     rng = random.Random(1)
     w = E.EvalWeights.random(11)
@@ -539,11 +517,6 @@ def test_measured_costs():
     print("\n" + "\n".join(lines))
     assert E.SCALAR_DENSE_MACS == 9312
     assert evals > 0
-
-
-# --------------------------------------------------------------------------
-# Gate 5: int16 bound proof under an assertion build
-# --------------------------------------------------------------------------
 
 
 def test_int16_bound_assertion_build():
@@ -647,9 +620,7 @@ def test_material_head_boundaries():
         assert got == min(7, max(0, (pc - 2) // 4))
 
 
-# --------------------------------------------------------------------------
 # Delta-vs-enumeration diagnostic (independent cross-check)
-# --------------------------------------------------------------------------
 
 
 def _enum_sets(board, p):

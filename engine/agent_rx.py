@@ -1,16 +1,4 @@
-"""Neural runtime adapter: observed FEN and clock to legal UCI move.
-
-Connects model loading, history reconciliation, root answer eligibility,
-bounded Python search, incremental integer evaluation and final legality
-validation. The public root adapter uses the classical baseline instead.
-
-Model loading and warmup belong in initialization. The evaluator tracks
-transactional make/unmake callbacks. Unknown history remains explicit;
-unmatched observations reset state and emit diagnostics. Evaluator faults
-fall back to the classical evaluator for the remainder of the call.
-
-Diagnostics are JSON lines on stderr. Random weights are available only
-for deterministic contract tests and do not establish playing strength."""
+"""F512 adapter for one game. Keep history between calls and emit JSON on stderr."""
 
 from __future__ import annotations
 
@@ -24,8 +12,7 @@ from typing import Any
 import numpy as np
 
 from engine.board import BK, WK, Board, move_to_uci, snapshot
-from engine.clock import now_ns
-from engine.clock_b import SoftAllocator, SoftScaler, committed_move
+from engine.clock import SoftAllocator, SoftScaler, now_ns
 from engine.evaluate import Evaluator, EvalWeights
 from engine import model_io
 from engine.movegen import generate_legal
@@ -34,9 +21,7 @@ from engine.state import GameState, referee_terminal
 from engine.tt import TranspositionTable
 from engine.history import HistoryTables
 
-# ---------------------------------------------------------------------------
 # Runtime configuration
-# ---------------------------------------------------------------------------
 
 INCREMENT_MS = 500
 PLY_CAP = 600
@@ -52,18 +37,11 @@ UTILITY_VERSION = 0
 
 _MOVES = [0] * 256
 
-
-# ---------------------------------------------------------------------------
 # Model <-> EvalWeights adapters
-# ---------------------------------------------------------------------------
 
 
 def weights_from_model_dict(model: dict) -> EvalWeights:
-    """RXF1 decoded sections ([in][out] head layout) -> EvalWeights ([out][in]).
-
-    Delegates to ``EvalWeights.from_model`` — the single adapter site, so the
-    [in][out]->[out][in] transpose and meta propagation cannot fork.
-    """
+    """Transpose the model's dense weights for evaluation."""
     return EvalWeights.from_model(model)
 
 
@@ -93,10 +71,7 @@ def model_dict_from_weights(w: EvalWeights, meta: dict | None = None) -> dict:
     }
 
 
-# ---------------------------------------------------------------------------
 # Memory-bounded model decode
-# ---------------------------------------------------------------------------
-
 
 read_model_frugal = model_io.read_model
 
@@ -116,24 +91,29 @@ def load_weights(path: str | Path) -> tuple[EvalWeights, dict]:
     return _weights_from_blob(blob)
 
 
-# ---------------------------------------------------------------------------
 # Diagnostics: one JSON object per line on stderr (never on the protocol pipe)
-# ---------------------------------------------------------------------------
 
 
 def _emit(payload: dict) -> None:
     try:
         line = json.dumps(payload, separators=(",", ":"), default=str)
         if len(line) > 1900:
-            line = line[:1900]
+            # Truncating the encoded line would leave invalid JSON.
+            line = json.dumps({"event": payload.get("event"), "truncated": True})
         print(line, file=sys.stderr, flush=True)
     except Exception:
         pass
 
 
-# ---------------------------------------------------------------------------
 # The wired agent
-# ---------------------------------------------------------------------------
+
+
+def committed_move(result, fallback: int) -> int:
+    """Prefer the last completed line over any in-progress candidate."""
+    if result is None:
+        return int(fallback)
+    pv = getattr(result, "pv", None)
+    return int(pv[0] if pv else getattr(result, "move", 0) or fallback)
 
 
 class Agent:
@@ -159,9 +139,6 @@ class Agent:
         self.evaluator = Evaluator(weights)
         self.history = HistoryTables()
         self.tt = TranspositionTable(tt_mib)
-        # clock_b: remaining-own-moves from our own 120+0.5 games (p40,
-        # capped at 38) so abort is not the default path. The no-flag
-        # invariant is reserve + measured unwind, not a 300-move horizon.
         self.allocator = SoftAllocator(reserve_ms=reserve_ms)
         self.scaler = SoftScaler()
         self.searcher = Searcher(
@@ -191,62 +168,39 @@ class Agent:
         # Optional opening book or tablebase lookup.
         self.root_table: Callable[[GameState], int | str | None] | None = None
 
-    # -- evaluator plumbing --------------------------------------------------
+    def _evaluator_fault(self, where: str, exc: Exception) -> None:
+        self._stack_ok = False
+        self.eval_faults += 1
+        _emit(
+            {
+                "event": "fallback",
+                "reason": "fallback:evaluator_fault",
+                "where": where,
+                "error": repr(exc)[:300],
+            }
+        )
 
     def _on_make(self, ply: int, m: int) -> None:
-        if not self._stack_ok:
-            return
-        try:
-            self.evaluator.push(self.searcher.board, m)
-        except Exception as exc:  # accumulator fault: degrade, never escape
-            self._stack_ok = False
-            self.eval_faults += 1
-            _emit(
-                {
-                    "event": "fallback",
-                    "reason": "fallback:evaluator_fault",
-                    "where": "push",
-                    "error": repr(exc)[:300],
-                }
-            )
+        if self._stack_ok:
+            try:
+                self.evaluator.push(self.searcher.board, m)
+            except Exception as exc:
+                self._evaluator_fault("push", exc)
 
     def _on_unmake(self, ply: int, m: int) -> None:
-        if not self._stack_ok:
-            return
-        try:
-            self.evaluator.pop()
-        except Exception as exc:
-            self._stack_ok = False
-            self.eval_faults += 1
-            _emit(
-                {
-                    "event": "fallback",
-                    "reason": "fallback:evaluator_fault",
-                    "where": "pop",
-                    "error": repr(exc)[:300],
-                }
-            )
+        if self._stack_ok:
+            try:
+                self.evaluator.pop()
+            except Exception as exc:
+                self._evaluator_fault("pop", exc)
 
     def _eval(self, board: Board) -> int:
-        """RAW static eval in centipawns (side to move); the only value fn."""
-        if not self._stack_ok:
-            return simple_eval(board)
-        try:
-            return self.evaluator.evaluate(board)
-        except Exception as exc:
-            self._stack_ok = False
-            self.eval_faults += 1
-            _emit(
-                {
-                    "event": "fallback",
-                    "reason": "fallback:evaluator_fault",
-                    "where": "evaluate",
-                    "error": repr(exc)[:300],
-                }
-            )
-            return simple_eval(board)
-
-    # -- history reconciliation ----------------------------------------------
+        if self._stack_ok:
+            try:
+                return self.evaluator.evaluate(board)
+            except Exception as exc:
+                self._evaluator_fault("evaluate", exc)
+        return simple_eval(board)
 
     def _reconcile(self, fen: str, incoming: Board) -> GameState:
         """Fold the observed FEN into game history; reset conservatively."""
@@ -288,8 +242,6 @@ class Agent:
             )
         return st
 
-    # -- root eligibility gate -------------------
-
     def _root_answer(self, state: GameState) -> tuple[str | None, str]:
         """Return (uci, "hit"|"miss"|"ineligible"); never raises."""
         b = state.board
@@ -329,8 +281,6 @@ class Agent:
                 return move_to_uci(m), "hit"
         return None, "miss"
 
-    # -- bounded search + authoritative result --------------------------------
-
     def _search(self, state: GameState, time_left_ms: int) -> tuple[SearchResult | None, Any]:
         alloc = self.allocator.allocate(
             max(0, int(time_left_ms)),
@@ -357,8 +307,6 @@ class Agent:
             )
             return None, alloc
         return result, alloc
-
-    # -- the one entry point --------------------------------------------------
 
     def get_move(self, fen: str, time_left_ms: int) -> str:
         t0 = time.perf_counter_ns()
@@ -400,21 +348,8 @@ class Agent:
                 self.evaluator.set_root(state.board)
                 self._stack_ok = True
             except Exception as exc:
-                self._stack_ok = False
-                self.eval_faults += 1
-                _emit(
-                    {
-                        "event": "fallback",
-                        "reason": "fallback:evaluator_fault",
-                        "where": "set_root",
-                        "error": repr(exc)[:300],
-                    }
-                )
+                self._evaluator_fault("set_root", exc)
 
-            # Root-terminal agreement with the referee: a root
-            # the referee has already adjudicated — fifty-move, threefold,
-            # ply cap, insufficient material — is never searched as a live
-            # position. Any legal move is a correct reply to a decided game.
             term = referee_terminal(state)
             result: SearchResult | None = None
             alloc = None
@@ -562,9 +497,7 @@ class Agent:
         return uci
 
 
-# ---------------------------------------------------------------------------
 # Process-level singleton + init/warm (the platform's 90 s import budget)
-# ---------------------------------------------------------------------------
 
 _AGENT: Agent | None = None
 
@@ -670,9 +603,7 @@ def reset_for_tests() -> None:
     _AGENT = None
 
 
-# ---------------------------------------------------------------------------
 # Kernel warm: compile every reachable specialization inside the init budget
-# ---------------------------------------------------------------------------
 
 # (fen, [uci moves]) — covers every move flag, a mirror-crossing king move
 # (king-bucket refresh path) and ordinary incremental replay.

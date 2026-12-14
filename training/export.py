@@ -205,9 +205,7 @@ def read_export_bytes(blob: bytes) -> tuple[dict, IntegerModel]:
     return header, sections_to_int_model(d)
 
 
-# ---------------------------------------------------------------------------
 # Legacy trainer dialect — read-only support for pre-unification artifacts.
-# ---------------------------------------------------------------------------
 
 
 def _read_export_bytes_legacy(blob: bytes) -> tuple[dict, IntegerModel]:

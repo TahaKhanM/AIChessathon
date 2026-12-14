@@ -100,8 +100,6 @@ def _init_rays() -> None:
 
 _init_rays()
 
-
-# ---------------------------------------------------------------------------
 # Search defaults shared by both backends.
 DEFAULT_PARAMS = {
     "rfp_depth": 8,
@@ -144,7 +142,6 @@ DEFAULT_PARAMS = {
     "pc_see_cap": 2500,
 }
 
-# ---------------------------------------------------------------------------
 # Layout.PARAM_ORDER packs both parameter groups into the compiled context.
 TUNING_EXTRA = {
     # values (ordering/SEE/gain; the eval function's own scale is unaffected)
@@ -478,410 +475,76 @@ def build_lmr_table(base_x100: int, div_x100: int) -> np.ndarray:
     return table
 
 
-# ---------------------------------------------------------------------------
 # Classical baseline, scored in centipawns from the side to move.
+# Rows follow ranks 1–8. Black uses the vertically mirrored square.
+# fmt: off
 _PSQT = {
     PAWN: (
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        5,
-        10,
-        10,
-        -20,
-        -20,
-        10,
-        10,
-        5,
-        5,
-        -5,
-        -10,
-        0,
-        0,
-        -10,
-        -5,
-        5,
-        0,
-        0,
-        0,
-        20,
-        20,
-        0,
-        0,
-        0,
-        5,
-        5,
-        10,
-        25,
-        25,
-        10,
-        5,
-        5,
-        10,
-        10,
-        20,
-        30,
-        30,
-        20,
-        10,
-        10,
-        50,
-        50,
-        50,
-        50,
-        50,
-        50,
-        50,
-        50,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
+          0,   0,   0,   0,   0,   0,   0,   0,
+          5,  10,  10, -20, -20,  10,  10,   5,
+          5,  -5, -10,   0,   0, -10,  -5,   5,
+          0,   0,   0,  20,  20,   0,   0,   0,
+          5,   5,  10,  25,  25,  10,   5,   5,
+         10,  10,  20,  30,  30,  20,  10,  10,
+         50,  50,  50,  50,  50,  50,  50,  50,
+          0,   0,   0,   0,   0,   0,   0,   0,
     ),
     KNIGHT: (
-        -50,
-        -40,
-        -30,
-        -30,
-        -30,
-        -30,
-        -40,
-        -50,
-        -40,
-        -20,
-        0,
-        5,
-        5,
-        0,
-        -20,
-        -40,
-        -30,
-        5,
-        10,
-        15,
-        15,
-        10,
-        5,
-        -30,
-        -30,
-        0,
-        15,
-        20,
-        20,
-        15,
-        0,
-        -30,
-        -30,
-        5,
-        15,
-        20,
-        20,
-        15,
-        5,
-        -30,
-        -30,
-        0,
-        10,
-        15,
-        15,
-        10,
-        0,
-        -30,
-        -40,
-        -20,
-        0,
-        0,
-        0,
-        0,
-        -20,
-        -40,
-        -50,
-        -40,
-        -30,
-        -30,
-        -30,
-        -30,
-        -40,
-        -50,
+        -50, -40, -30, -30, -30, -30, -40, -50,
+        -40, -20,   0,   5,   5,   0, -20, -40,
+        -30,   5,  10,  15,  15,  10,   5, -30,
+        -30,   0,  15,  20,  20,  15,   0, -30,
+        -30,   5,  15,  20,  20,  15,   5, -30,
+        -30,   0,  10,  15,  15,  10,   0, -30,
+        -40, -20,   0,   0,   0,   0, -20, -40,
+        -50, -40, -30, -30, -30, -30, -40, -50,
     ),
     BISHOP: (
-        -20,
-        -10,
-        -10,
-        -10,
-        -10,
-        -10,
-        -10,
-        -20,
-        -10,
-        5,
-        0,
-        0,
-        0,
-        0,
-        5,
-        -10,
-        -10,
-        10,
-        10,
-        10,
-        10,
-        10,
-        10,
-        -10,
-        -10,
-        0,
-        10,
-        10,
-        10,
-        10,
-        0,
-        -10,
-        -10,
-        5,
-        5,
-        10,
-        10,
-        5,
-        5,
-        -10,
-        -10,
-        0,
-        5,
-        10,
-        10,
-        5,
-        0,
-        -10,
-        -10,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        -10,
-        -20,
-        -10,
-        -10,
-        -10,
-        -10,
-        -10,
-        -10,
-        -20,
+        -20, -10, -10, -10, -10, -10, -10, -20,
+        -10,   5,   0,   0,   0,   0,   5, -10,
+        -10,  10,  10,  10,  10,  10,  10, -10,
+        -10,   0,  10,  10,  10,  10,   0, -10,
+        -10,   5,   5,  10,  10,   5,   5, -10,
+        -10,   0,   5,  10,  10,   5,   0, -10,
+        -10,   0,   0,   0,   0,   0,   0, -10,
+        -20, -10, -10, -10, -10, -10, -10, -20,
     ),
     ROOK: (
-        0,
-        0,
-        0,
-        5,
-        5,
-        0,
-        0,
-        0,
-        -5,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        -5,
-        -5,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        -5,
-        -5,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        -5,
-        -5,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        -5,
-        -5,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        -5,
-        5,
-        10,
-        10,
-        10,
-        10,
-        10,
-        10,
-        5,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
+          0,   0,   0,   5,   5,   0,   0,   0,
+         -5,   0,   0,   0,   0,   0,   0,  -5,
+         -5,   0,   0,   0,   0,   0,   0,  -5,
+         -5,   0,   0,   0,   0,   0,   0,  -5,
+         -5,   0,   0,   0,   0,   0,   0,  -5,
+         -5,   0,   0,   0,   0,   0,   0,  -5,
+          5,  10,  10,  10,  10,  10,  10,   5,
+          0,   0,   0,   0,   0,   0,   0,   0,
     ),
     QUEEN: (
-        -20,
-        -10,
-        -10,
-        -5,
-        -5,
-        -10,
-        -10,
-        -20,
-        -10,
-        0,
-        5,
-        0,
-        0,
-        0,
-        0,
-        -10,
-        -10,
-        5,
-        5,
-        5,
-        5,
-        5,
-        0,
-        -10,
-        0,
-        0,
-        5,
-        5,
-        5,
-        5,
-        0,
-        -5,
-        -5,
-        0,
-        5,
-        5,
-        5,
-        5,
-        0,
-        -5,
-        -10,
-        0,
-        5,
-        5,
-        5,
-        5,
-        0,
-        -10,
-        -10,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        -10,
-        -20,
-        -10,
-        -10,
-        -5,
-        -5,
-        -10,
-        -10,
-        -20,
+        -20, -10, -10,  -5,  -5, -10, -10, -20,
+        -10,   0,   5,   0,   0,   0,   0, -10,
+        -10,   5,   5,   5,   5,   5,   0, -10,
+          0,   0,   5,   5,   5,   5,   0,  -5,
+         -5,   0,   5,   5,   5,   5,   0,  -5,
+        -10,   0,   5,   5,   5,   5,   0, -10,
+        -10,   0,   0,   0,   0,   0,   0, -10,
+        -20, -10, -10,  -5,  -5, -10, -10, -20,
     ),
     KING: (
-        20,
-        30,
-        10,
-        0,
-        0,
-        10,
-        30,
-        20,
-        20,
-        20,
-        0,
-        0,
-        0,
-        0,
-        20,
-        20,
-        -10,
-        -20,
-        -20,
-        -20,
-        -20,
-        -20,
-        -20,
-        -10,
-        -20,
-        -30,
-        -30,
-        -40,
-        -40,
-        -30,
-        -30,
-        -20,
-        -30,
-        -40,
-        -40,
-        -50,
-        -50,
-        -40,
-        -40,
-        -30,
-        -30,
-        -40,
-        -40,
-        -50,
-        -50,
-        -40,
-        -40,
-        -30,
-        -30,
-        -40,
-        -40,
-        -50,
-        -50,
-        -40,
-        -40,
-        -30,
-        -30,
-        -40,
-        -40,
-        -50,
-        -50,
-        -40,
-        -40,
-        -30,
+         20,  30,  10,   0,   0,  10,  30,  20,
+         20,  20,   0,   0,   0,   0,  20,  20,
+        -10, -20, -20, -20, -20, -20, -20, -10,
+        -20, -30, -30, -40, -40, -30, -30, -20,
+        -30, -40, -40, -50, -50, -40, -40, -30,
+        -30, -40, -40, -50, -50, -40, -40, -30,
+        -30, -40, -40, -50, -50, -40, -40, -30,
+        -30, -40, -40, -50, -50, -40, -40, -30,
     ),
 }
+# fmt: on
 
 
 def simple_eval(board: Board) -> int:
-    """Material + PSQT stand-in, centipawns from the side to move."""
+    """Material, piece-square bonuses and a ten-centipawn tempo bonus."""
     sq = board._sq
     score = 0
     for s in range(64):
@@ -894,9 +557,7 @@ def simple_eval(board: Board) -> int:
     return score + 10 if board.side == 0 else -score + 10
 
 
-# ---------------------------------------------------------------------------
 # Helpers shared by the search
-# ---------------------------------------------------------------------------
 
 
 def _attackers_to(board: Board, sq: int, occ: int) -> int:
@@ -1277,8 +938,6 @@ class Searcher:
         self.on_null: list[Callable[[int], None]] = []
         self.on_unnull: list[Callable[[int], None]] = []
 
-    # -- lifecycle -----------------------------------------------------------
-
     def new_game(self) -> None:
         """Clear per-game state (TT, histories). Call once per new game."""
         self.tt.clear()
@@ -1304,8 +963,6 @@ class Searcher:
         v.rep = self.node_rep[ply]
         v.unknown = self._unknown
         return v
-
-    # -- path/repetition ------------------------------------------------------
 
     def _rep_scan(self, ply: int) -> tuple[bool, int]:
         """(in-path hit, game-history hits) for the current key.
@@ -1361,8 +1018,6 @@ class Searcher:
             self.path_null_floor[ply] = self.path_null_floor[ply - 1]
             self.path_irr_floor[ply] = ply if irr else self.path_irr_floor[ply - 1]
 
-    # -- evaluation -----------------------------------------------------------
-
     def _static_eval(self, ply: int) -> int:
         v = self.eval_fn(self.board)
         if v > self.eval_clamp:
@@ -1378,8 +1033,6 @@ class Searcher:
         if v < -self.eval_clamp:
             return -self.eval_clamp
         return v
-
-    # -- move ordering --------------------------------------------------------
 
     def _score_moves(self, n: int, ply: int, tt_move16: int, in_qsearch: bool) -> None:
         board = self.board
@@ -1450,8 +1103,6 @@ class Searcher:
             scores[i], scores[best] = scores[best], scores[i]
         return moves[i]
 
-    # -- draw / terminal heuristics -------------------------------------------
-
     def _draw_score(self, ply: int, checked: bool) -> int | None:
         """Heuristic draw value, or None. Referee order: mate beats draws, so
         when a draw condition holds while in check we must confirm a legal
@@ -1480,8 +1131,6 @@ class Searcher:
                 return -MATE + ply
         self._note(reason, ply)
         return DRAW
-
-    # -- qsearch ----------------------------------------------------------------
 
     def _qs(self, alpha: int, beta: int, ply: int) -> int:
         info = self.info
@@ -1637,8 +1286,6 @@ class Searcher:
                 k += 1
         return k
 
-    # -- transactional make/unmake --------------------------------------------
-
     def _make(self, ply: int, m: int) -> None:
         irr = _is_irreversible(self.board, m)
         for cb in self.on_make:
@@ -1661,8 +1308,6 @@ class Searcher:
         self.board.unmake_null()
         for cb in self.on_unnull:
             cb(ply)
-
-    # -- main search ------------------------------------------------------------
 
     def _ab(self, depth: int, alpha: int, beta: int, ply: int, is_pv: int, cut_node: int) -> int:
         if depth <= 0:
@@ -2317,8 +1962,6 @@ class Searcher:
                 return buf[i]
         return 0
 
-    # -- iterative deepening driver -------------------------------------------
-
     def _begin(self, state: GameState, hard_ns: int, node_limit: int) -> None:
         info = self.info
         self.state = state
@@ -2490,12 +2133,7 @@ class Searcher:
                     break
             now = self.now()
             if self.deadline.stop:
-                # An aborted iteration never overwrites a completed PV:
-                # ``result`` keeps the last completed iteration's committed
-                # (move, score, depth, pv) — or the pre-search legal fallback
-                # when no iteration has completed. ``partial`` records that
-                # the in-flight iteration's root results were discarded; it
-                # is telemetry, never a provenance claim on the move.
+                # Leave the last complete move and principal variation intact.
                 result.aborted = True
                 result.fallback_used = result.depth == 0
                 result.partial = True
@@ -2558,8 +2196,6 @@ class Searcher:
         if len(vals) < 2:
             return -1
         return vals[0] - vals[1]
-
-    # -- convenience one-shot entry -------------------------------------------
 
     def choose_move(
         self,

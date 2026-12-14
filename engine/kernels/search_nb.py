@@ -235,12 +235,9 @@ for _i, _r in enumerate(_REASONS):
     assert globals()["R_" + _r] == _i, f"R_{_r} constant drifted"
 del _i, _r
 
-
-# ---------------------------------------------------------------------------
 # hard clock — direct clock_gettime(CLOCK_MONOTONIC) via engine.kernels.nclock.
 # The kernel stores a *budget* (ns duration) + the clock's own start stamp so
 # the clock epoch never has to match time.monotonic_ns (different on macOS).
-# ---------------------------------------------------------------------------
 
 from engine.kernels.nclock import clock_ns  # noqa: E402
 
@@ -267,9 +264,7 @@ def n_poll(ctx):
     return L[X_ST + I_DL_STOP] != 0
 
 
-# ---------------------------------------------------------------------------
 # stats / path / repetition — mirror of _note, _push_path, _rep_scan
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -346,9 +341,7 @@ def n_draw_score(ctx, ply, checked):
     return True, np.int64(DRAW)
 
 
-# ---------------------------------------------------------------------------
 # value context + corrected eval
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -377,9 +370,7 @@ def n_corrected(ctx, raw):
     return v
 
 
-# ---------------------------------------------------------------------------
 # ordering — mirror of _score_moves / _pick / _gen_noisy / _move16_at
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -488,9 +479,7 @@ def n_move16_at(ctx, ply, move16):
     return np.int64(0)
 
 
-# ---------------------------------------------------------------------------
 # transactional make/unmake with eval push + path bookkeeping
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -524,14 +513,12 @@ def n_unmake_null(ctx, ply):
         n_ev_pop(ctx)
 
 
-# ---------------------------------------------------------------------------
 # single-dispatcher search — quiescence (depth <= 0) + PVS alpha-beta.
 #
 # The two are merged into ONE njit function deliberately: every edge in the
 # call graph becomes self-recursion, which avoids a flaky aarch64/numba
 # cross-dispatcher crash observed with separate n_qs/n_ab dispatchers
 # (call_cfunc null-deref, numba#9857/#8738 family).
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -1215,9 +1202,7 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
     return best
 
 
-# ---------------------------------------------------------------------------
 # per-search reset — mirror of Searcher._begin (+tt.new_search, eval set_root)
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)

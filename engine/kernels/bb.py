@@ -89,10 +89,7 @@ for _sq in range(64):
     _ROOK_RAYS[_sq] = _RPOS[_sq, 0] | _RPOS[_sq, 1] | _RNEG[_sq, 0] | _RNEG[_sq, 1]
     _BISHOP_RAYS[_sq] = _BPOS[_sq, 0] | _BPOS[_sq, 1] | _BNEG[_sq, 0] | _BNEG[_sq, 1]
 
-
-# ---------------------------------------------------------------------------
 # bit helpers (int64 results — keeps int arithmetic uniform downstream)
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -162,9 +159,7 @@ def k_queen_attacks(sq, occ):
     return k_bishop_attacks(sq, occ) | k_rook_attacks(sq, occ)
 
 
-# ---------------------------------------------------------------------------
 # attack queries — mirror movegen.square_attacked / _pin_mask / _ep_legal
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -274,9 +269,7 @@ def k_ep_zobrist(ctx):
     return U0
 
 
-# ---------------------------------------------------------------------------
 # piece place/remove on the kernel arenas
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -299,10 +292,8 @@ def _k_remove(ctx, sq, piece):
     U[X_OCC + 2] &= M64 ^ bit
 
 
-# ---------------------------------------------------------------------------
 # make / unmake — mirrors Board.make / Board.unmake including the
 # ep-square Zobrist (which requires the legal-EP test each make).
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -447,9 +438,7 @@ def k_unmake_null(ctx):
     k_unmake(ctx)
 
 
-# ---------------------------------------------------------------------------
 # move emission helpers (same order as movegen._gen_legal)
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -560,9 +549,7 @@ def _emit_slider(ctx, buf, n, pieces, bishop, ptype, target, king, pinned):
     return n
 
 
-# ---------------------------------------------------------------------------
 # legal move generation — mirrors movegen._gen_legal emission order exactly
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -744,9 +731,7 @@ def k_gen_legal(ctx, buf):
     return n
 
 
-# ---------------------------------------------------------------------------
 # misc position queries used by search
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)

@@ -86,8 +86,6 @@ class CompiledSearcher:
         self.state: GameState | None = None
         self.board: Board = Board()
 
-    # -- state sync --------------------------------------------------------
-
     def _sync_state(self, state: GameState) -> None:
         """Copy game position + known history into the arenas."""
         self.state = state
@@ -105,8 +103,6 @@ class CompiledSearcher:
         st[L.I_UNKNOWN] = 1 if state.unknown_prefix else 0
         st[L.I_MODELVER] = state.model_version
         st[L.I_UTILVER] = state.utility_version
-
-    # -- info accessors (Info-compatible) -----------------------------------
 
     @property
     def nodes(self) -> int:
@@ -127,8 +123,6 @@ class CompiledSearcher:
     @property
     def root_score(self) -> int:
         return int(self.st[L.I_ROOTSCORE])
-
-    # -- the search driver — mirror of Searcher.search ----------------------
 
     def search(
         self,
@@ -304,8 +298,6 @@ class CompiledSearcher:
         if len(vals) < 2:
             return -1
         return vals[0] - vals[1]
-
-    # -- convenience one-shot entry — mirror of choose_move ------------------
 
     def choose_move(
         self,

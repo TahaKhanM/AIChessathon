@@ -1,6 +1,6 @@
 """Typed sharded training records implementing the ``rx-final-1`` contract.
 
-The minimum contract is ``spec/RX_FINAL_PLAN/training_schema.json``; this
+The minimum contract is ``training/records.schema.json``; this
 module enforces the expressible parts (required fields, enums, ranges, WDL
 normalisation, score-kind/field coherence) plus the semantic rules listed
 under ``semantic_checks_not_expressible_here`` that can be checked locally.
@@ -53,8 +53,6 @@ VARIANTS = {"standard", "chess960", "other"}
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
-
-# --------------------------------------------------------------------------
 # constructors
 
 
@@ -179,7 +177,6 @@ def make_record(
     }
 
 
-# --------------------------------------------------------------------------
 # validation
 
 
@@ -286,7 +283,6 @@ def validate_record(rec: dict) -> list[str]:
     return errs
 
 
-# --------------------------------------------------------------------------
 # shard IO
 
 

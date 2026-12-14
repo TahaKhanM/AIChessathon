@@ -33,9 +33,9 @@ jobs:
           python -m venv /tmp/chess-wheel
           /tmp/chess-wheel/bin/python -m pip install dist/*.whl
           cd /tmp
-          /tmp/chess-wheel/bin/python -c "import agent, chess; from engine.clock_b.horizon import estimated_moves_to_go; assert estimated_moves_to_go(0) == 38; b = chess.Board(); assert chess.Move.from_uci(agent.get_move(b.fen(), 0)) in b.legal_moves"
-      - run: uv run python -m bench.run --depth 3 --repeats 3 --output bench/results/ci.json
+          /tmp/chess-wheel/bin/python -c "import agent, chess; from engine.clock import estimated_moves_to_go; assert estimated_moves_to_go(0) == 38; b = chess.Board(); assert chess.Move.from_uci(agent.get_move(b.fen(), 0)) in b.legal_moves"
+      - run: uv run python -m tests.benchmark --depth 3 --repeats 3 --output benchmark.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: benchmark
-          path: bench/results/ci.json
+          path: benchmark.json

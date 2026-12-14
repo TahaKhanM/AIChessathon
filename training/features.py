@@ -31,7 +31,7 @@ import numpy as np
 
 from training.feature_spec import SPEC, FeatureSpec
 
-# --- square / bitboard helpers -------------------------------------------------
+# --- square / bitboard helpers
 # Square convention matches both Stockfish and python-chess: A1=0 .. H8=63,
 # sq = rank*8 + file.
 
@@ -131,7 +131,7 @@ def _slider_attacks(pt: int, sq: int, occupied: int) -> int:
     return bb
 
 
-# --- FullThreats lookup tables (pinned source port) ---------------------------
+# --- FullThreats lookup tables (pinned source port)
 # Stockfish piece numbering: W_PAWN=1..W_KING=6, B_PAWN=9..B_KING=14.
 def _sf_piece(color: chess.Color, pt: int) -> int:
     return pt if color == chess.WHITE else pt + 8
@@ -304,7 +304,7 @@ def pt_of(sf_piece: int) -> int:
     return sf_piece % 8
 
 
-# --- pawn-pair dense map --------------------------------------------------------
+# --- pawn-pair dense map
 def _build_pp_maps(spec: FeatureSpec) -> tuple[np.ndarray, dict[tuple[int, int], int], int]:
     """identity id = relcolour*48 + (norm_rank-1)*8 + file, norm_rank in 1..6.
 
@@ -394,7 +394,6 @@ class FeatureEncoder:
                     lo, hi = (sa, sb) if sa < sb else (sb, sa)
                     self.pp_row_to_fac[idx] = self.pp_factor_map[(lo, hi)]
 
-    # -- helpers ---------------------------------------------------------------
     def material_head(self, board: chess.Board) -> int:
         n = bin(board.occupied).count("1")
         return min(7, max(0, (n - 2) // 4))
@@ -410,7 +409,6 @@ class FeatureEncoder:
         bucket = int(self.king_map[nksq // 8, nksq % 8])
         return mirror, nksq, bucket
 
-    # -- encoders ---------------------------------------------------------------
     def encode(self, board: chess.Board) -> Encoded:
         out = []
         for perspective in (board.turn, not board.turn):
@@ -447,7 +445,7 @@ class FeatureEncoder:
                 if 1 <= nrank <= 6:  # normalised ranks 2..7 only
                     pawn_ids.append(rel * 48 + (nrank - 1) * 8 + nsq % 8)
 
-        # threats ---------------------------------------------------------------
+        # threats
         thr_rows: list[int] = []
         pawn_t = int(board.knights | board.rooks)
         minor_t = int(board.pawns | board.knights | board.bishops | board.rooks)
@@ -493,7 +491,7 @@ class FeatureEncoder:
                         if idx < self.spec.threats.rows:
                             thr_rows.append(idx)
 
-        # pawn pairs --------------------------------------------------------------
+        # pawn pairs
         pp_rows: list[int] = []
         pawn_ids.sort()
         for j in range(len(pawn_ids)):

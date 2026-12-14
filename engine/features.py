@@ -51,10 +51,8 @@ from engine.board import (
 )
 from engine.movegen import BISHOP_NEG, BISHOP_POS, ROOK_NEG, ROOK_POS, bishop_attacks, rook_attacks
 
-# ---------------------------------------------------------------------------
-# Canonical contract constants (spec/RX_FINAL_PLAN/architecture.json is
+# Canonical contract constants (training/architecture.json is
 # authoritative; tests assert these literals against the JSON).
-# ---------------------------------------------------------------------------
 
 PERSPECTIVES = 2
 CHANNELS = 512
@@ -138,9 +136,7 @@ class FeatureContractError(ValueError):
     """Raised when the canonical integer/index contract is violated."""
 
 
-# ---------------------------------------------------------------------------
 # Perspective normalisation and piece-square features
-# ---------------------------------------------------------------------------
 
 
 def orientation(persp: int, ksq: int) -> int:
@@ -170,9 +166,7 @@ def psq_index(persp: int, ksq: int, piece: int, sq: int) -> int:
     return king_bucket(persp, ksq) * 768 + rel * 384 + (piece % 6) * 64 + osq
 
 
-# ---------------------------------------------------------------------------
 # FullThreats: pinned Stockfish@59aae690 definition
-# ---------------------------------------------------------------------------
 
 
 # Stockfish piece codes: W_PAWN=1..W_KING=6, B_PAWN=9..B_KING=14.
@@ -341,9 +335,7 @@ def active_threat_indices(board: Board, persp: int) -> np.ndarray:
     return np.asarray(out, dtype=np.int32)
 
 
-# ---------------------------------------------------------------------------
 # Compact pawn pairs: 96 identities, 1,488 dense rows
-# ---------------------------------------------------------------------------
 
 PP_ALL_PAIRS = 96 * 95 // 2  # 4560 triangular slots before the dense remap
 
@@ -403,9 +395,7 @@ def active_pawn_pair_indices(board: Board, persp: int) -> np.ndarray:
     return np.asarray(out, dtype=np.int32)
 
 
-# ---------------------------------------------------------------------------
 # Combined active features / accumulator
-# ---------------------------------------------------------------------------
 
 
 def active_psq_indices(board: Board, persp: int) -> np.ndarray:
@@ -455,9 +445,7 @@ def feature_delta(
     )
 
 
-# ---------------------------------------------------------------------------
 # Integer contract
-# ---------------------------------------------------------------------------
 
 
 def check_abs_bound(values: np.ndarray, limit: int, what: str) -> None:
@@ -589,9 +577,7 @@ class Accumulator:
         self.state[persp] = tmp
 
 
-# ---------------------------------------------------------------------------
 # Scalar integer head (reference arithmetic; the Numba kernels mirror this)
-# ---------------------------------------------------------------------------
 
 
 def material_stack(piece_count: int) -> int:
@@ -689,9 +675,7 @@ def evaluate_position(model: dict, board: Board) -> int:
     return int(res["scalar"])
 
 
-# ---------------------------------------------------------------------------
 # Schema manifest: the single source of truth other components pin to.
-# ---------------------------------------------------------------------------
 
 
 def schema_manifest() -> dict:

@@ -182,12 +182,10 @@ def test_same_key_shallow_does_not_evict_deep() -> None:
     assert pr.depth == 12 and pr.score == 200
 
 
-# ---------------------------------------------------------------------------
 # Same-key replacement policy: worth = depth (+2 for EXACT)
 # minus 4 plies per generation of age — the same scale the cross-key cluster
 # scan uses. The incumbent is replaced only on a strict win, or on a tie when
 # the new entry is not shallower. Every decision edge is probed below.
-# ---------------------------------------------------------------------------
 
 SAME_KEY = 0xA5A5C3C30F0F5A5A
 
