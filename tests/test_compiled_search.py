@@ -1,120 +1,73 @@
-"""Run recursive search in a fresh process, then reload its Numba cache."""
-
-from __future__ import annotations
+"""A fresh Python process must be able to load and run the cached Numba search."""
 
 import json
 import os
 import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
-import pytest
+from engine.evaluate import EvalWeights
+from engine.kernels.driver import CompiledSearcher
+from engine.kernels.search_nb import n_search
+from engine.search import MATE
+from engine.state import GameState, _match_uci
+from engine.tt import BOUND_EXACT, TranspositionTable, ValueContext
+from tests.benchmark import POSITIONS
 
-_REPO = Path(__file__).resolve().parents[1]
 
-_CHILD_SRC = textwrap.dedent(
-    """
-    import faulthandler, json, sys, time
-    faulthandler.enable()
-    sys.path.insert(0, {repo!r})
-    from engine.evaluate import EvalWeights
-    from engine.kernels import search_nb as SN
-    from engine.kernels.driver import CompiledSearcher
-    from engine.search import MATE
-    from engine.state import GameState
-    from engine.tt import BOUND_EXACT, TranspositionTable, ValueContext
-
-    START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-    KIWI = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
-    ABORT = "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"
-    far = lambda: time.monotonic_ns() + 10**12
-
-    out = {{"nsig": None, "searches": []}}
+def run_searches():
+    results = []
+    opening = GameState.from_fen(POSITIONS["opening"])
     for kind in (0, 1):
-        w = EvalWeights.random(1234) if kind else None
-        s = CompiledSearcher(tt=TranspositionTable(mib=4), check_mask=15,
-                             weights=w, eval_kind=kind)
-        assert s.choose_move(GameState.from_fen(START), 0, root_answer=lambda _: "e2e4") == "e2e4"
+        weights = EvalWeights.random(1234) if kind else None
+        searcher = CompiledSearcher(
+            tt=TranspositionTable(mib=4), check_mask=15, weights=weights, eval_kind=kind
+        )
+        assert searcher.choose_move(opening, 0, root_answer=lambda _: "e2e4") == "e2e4"
+
         # A deeper entry can retain an old hint even after a new root search.
+        hint = _match_uci(opening.board, "a2a3")
         ctx = ValueContext(0, 600, 0, 0, 1, True)
-        a2a3 = 8 | (16 << 6)
-        s.tt.store(int(GameState.from_fen(START).board.key), a2a3, 0, 0, 32, BOUND_EXACT, ctx, 0)
-        for age, (fen, d) in enumerate(((START, 1), (START, 3), (KIWI, 3)), start=1):
-            r = s.search(GameState.from_fen(fen), hard_ns=far(), max_depth=d)
-            assert r.pv and r.pv[0] == r.move
-            assert s.tt.age == age and s.tt.writes > 1
-            out["searches"].append(
-                {{"kind": kind, "d": d, "move": int(r.move),
-                  "score": int(r.score), "nodes": int(r.nodes),
-                  "aborted": bool(r.aborted)}})
-        # Interrupt a recursive search while the board has pending moves.
-        r = s.search(GameState.from_fen(ABORT), hard_ns=far(),
-                     max_depth=12, node_limit=251)
-        out["searches"].append(
-            {{"kind": kind, "abort": True, "aborted": bool(r.aborted),
-              "move": int(r.move), "nodes": int(r.nodes)}})
-        # A spent budget must never become the kernel's unlimited sentinel.
-        r = s.search(GameState.from_fen(START), hard_ns=1, max_depth=2)
-        assert r.aborted and r.fallback_used and r.move and r.depth == r.nodes == s.nodes == 0
-        mated = "K7/1q6/2k5/8/8/8/8/8 w - - 1 301"
-        r = s.search(GameState.from_fen(mated), max_depth=1)
-        assert not r.aborted and not r.move and r.score == -MATE and r.nodes == 0
-    out["nsig"] = len(SN.n_search.signatures)
-    print("CHILD-RESULT " + json.dumps(out), flush=True)
-    """
-)
+        searcher.tt.store(opening.board.key, hint, 0, 0, 32, BOUND_EXACT, ctx, 0)
+        for age, (name, depth) in enumerate((("opening", 1), ("opening", 3), ("middlegame", 3)), 1):
+            result = searcher.search(GameState.from_fen(POSITIONS[name]), max_depth=depth)
+            assert result.depth == depth and not result.aborted
+            assert result.pv[0] == result.move and result.nodes > 0
+            assert searcher.tt.age == age and searcher.tt.writes > 1
+            results.append((result.uci, result.score, result.nodes))
+
+        endgame = GameState.from_fen(POSITIONS["endgame"])
+        result = searcher.search(endgame, max_depth=12, node_limit=251)
+        assert result.aborted and result.move and result.nodes > 0
+        results.append((result.uci, result.score, result.nodes))
+
+        # An expired deadline is different from the kernel's unlimited sentinel.
+        result = searcher.search(opening, hard_ns=1, max_depth=2)
+        assert result.aborted and result.fallback_used and result.move
+        assert result.depth == result.nodes == searcher.nodes == 0
+        mated = GameState.from_fen("K7/1q6/2k5/8/8/8/8/8 w - - 1 301")
+        result = searcher.search(mated, max_depth=1)
+        assert not result.aborted and not result.move and result.score == -MATE and not result.nodes
+
+    # Recursive calls across specializations can fail to resolve on cache reload.
+    assert len(n_search.signatures) == 1
+    return results
 
 
-def _run_child(cache_dir: Path) -> subprocess.CompletedProcess:
-    env = os.environ.copy()
-    env["NUMBA_CACHE_DIR"] = str(cache_dir)
-    env["PYTHONUNBUFFERED"] = "1"
-    return subprocess.run(
-        [sys.executable, "-c", _CHILD_SRC.format(repo=str(_REPO))],
-        cwd=str(_REPO),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=1800,
-    )
+def test_cached_search_matches_fresh_process(tmp_path):
+    def run():
+        output = subprocess.check_output(
+            [sys.executable, "-X", "faulthandler", "-m", "tests.test_compiled_search"],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "NUMBA_CACHE_DIR": str(tmp_path)},
+            text=True,
+            timeout=1800,
+        )
+        return json.loads(output)
+
+    fresh = run()
+    assert run() == fresh
 
 
-def _child_payload(proc: subprocess.CompletedProcess) -> dict:
-    for line in proc.stdout.splitlines():
-        if line.startswith("CHILD-RESULT "):
-            return json.loads(line[len("CHILD-RESULT ") :])
-    return {}
-
-
-@pytest.fixture(scope="module")
-def cached_search(tmp_path_factory) -> dict:
-    """Compare a fresh compile with a second process using its cache."""
-    cache = tmp_path_factory.mktemp("nbcache")
-    proc = _run_child(cache)
-    assert proc.returncode == 0, "fresh compile failed\n" + proc.stderr[-3000:]
-    fresh = _child_payload(proc)
-    assert fresh.get("searches"), "child produced no search results"
-    proc = _run_child(cache)
-    assert proc.returncode == 0, (
-        f"cache-load process exited with {proc.returncode}\n"
-        + proc.stdout[-1500:]
-        + "\n--- stderr ---\n"
-        + proc.stderr[-3000:]
-    )
-    payload = _child_payload(proc)
-    assert payload == fresh
-    return payload
-
-
-def test_cache_load_search_does_not_segfault(cached_search: dict) -> None:
-    kinds = {s.get("kind") for s in cached_search["searches"]}
-    assert kinds == {0, 1}, "must exercise eval_kind 0 and 1 from cache"
-    for sample in cached_search["searches"]:
-        assert sample["move"] and sample["nodes"] > 0
-        assert sample["aborted"] == sample.get("abort", False)
-
-
-def test_n_search_single_specialization(cached_search: dict) -> None:
-    """Cached calls across specializations can fail to resolve on reload."""
-    assert cached_search["nsig"] == 1
+if __name__ == "__main__":
+    print(json.dumps(run_searches()))

@@ -11,17 +11,13 @@ from engine.board import Board, move_to_uci
 from engine.evaluate import EvalWeights, evaluate_fresh
 from engine.movegen import generate_legal, legal_uci
 from engine.search import SearchResult
-from engine.state import GameState, referee_terminal
+from engine.state import GameState
 
 STARTPOS = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 EP_FEN = "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2"
 PROMO_FEN = "4k3/P7/8/8/8/8/8/4K3 w - - 0 1"
 MATE_FEN = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3"
 STALEMATE_FEN = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"
-INSUFFICIENT_FEN = "8/8/8/8/8/8/8/K6k w - - 0 1"
-FIFTY_FEN = "4k3/8/8/8/8/8/8/R3K3 w - - 100 60"
-CAP_FEN = "4k3/8/8/8/8/8/7P/4K3 w - - 50 301"  # ply 600
-MATE_AT_CAP_FEN = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 301"
 
 _buf = [0] * 256
 
@@ -91,12 +87,6 @@ def test_export_path_and_numpy_wrapper_agree(weights, tmp_path):
     np.save(wrapped, np.array([1, 2], dtype=np.int64))
     with pytest.raises(model_io.ModelFormatError):
         agent_rx.load_weights(wrapped)
-
-
-def test_evaluator_is_the_value_fn(agent):
-    ag, _ = agent
-    assert ag.searcher.eval_fn.__self__ is ag
-    assert isinstance(ag.evaluator, agent_rx.Evaluator)
 
 
 @pytest.mark.parametrize(
@@ -179,31 +169,19 @@ def test_root_gate_hit_returns_stored_move(agent):
     assert any(d.get("book") == "hit" for d in diags)
 
 
-def test_root_gate_illegal_answer_falls_to_search(agent):
+@pytest.mark.parametrize("answer", [None, "a1a8", RuntimeError("book corrupted")])
+def test_unusable_book_answer_searches_normally(agent, answer):
     ag, diags = agent
-    ag.root_table = lambda state: "a1a8"  # never legal in the start position
+
+    def lookup(state):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    ag.root_table = lookup
     uci = ag.get_move(STARTPOS, 5000)
-    assert uci != "a1a8"
-    assert uci in legal_uci(Board.from_fen(STARTPOS))
-
-
-def test_root_gate_exception_falls_to_search(agent):
-    ag, _ = agent
-
-    def boom(state):
-        raise RuntimeError("book corrupted")
-
-    ag.root_table = boom
-    uci = ag.get_move(STARTPOS, 5000)
-    assert uci in legal_uci(Board.from_fen(STARTPOS))
-    assert ag.fallback_events == 0  # a gate error is a miss, not a fallback
-
-
-def test_root_gate_miss_searches(agent):
-    ag, diags = agent
-    ag.root_table = lambda state: None
-    uci = ag.get_move(STARTPOS, 5000)
-    assert uci in legal_uci(Board.from_fen(STARTPOS))
+    assert chess.Move.from_uci(uci) in chess.Board().legal_moves
+    assert ag.last_result.nodes > 0 and ag.fallback_events == 0
     assert any(d.get("book") == "miss" for d in diags)
 
 
@@ -230,78 +208,35 @@ def test_empty_clock_returns_legal_move(agent, budget):
     assert ag.get_move(STARTPOS, budget) in legal_uci(Board.from_fen(STARTPOS))
 
 
-def test_aborted_iteration_keeps_completed_pv(agent):
-    """An aborted iteration never overwrites the best completed PV."""
-    from tests.test_search_abort import _CommitTap
-
+def test_interrupted_f512_search_agrees_with_completed_depth(agent):
     ag, _ = agent
     state = GameState.from_fen(STARTPOS)
     ag.evaluator.set_root(state.board)
-    full = ag.searcher.search(state, max_depth=4)
-    assert full.move and full.depth >= 3 and not full.fallback_used
-    res = None
-    last = None
-    for limit in (60, 150, 400, 1200, 4000):
-        tap = _CommitTap(ag.searcher)
-        try:
-            res = ag.searcher.search(state, node_limit=limit, max_depth=10)
-        finally:
-            tap.close()
-        if res.aborted and tap.last is not None:
-            last = tap.last
-            break
-    assert res is not None and res.aborted
-    if last is not None:
-        assert res.move == last["move"]
-        assert res.pv == last["pv"]
-    else:
-        # zero completed iterations: the pre-search legal fallback stands
-        assert generate_legal(state.board, _buf) > 0
-        assert res.move == _buf[0]
-    assert res.move == 0 or move_to_uci(res.move) in legal_uci(state.board)
-    # and the completed-iteration commit is intact either way
-    assert full.pv and all(m != 0 for m in full.pv)
+    interrupted = ag.searcher.search(state, node_limit=251, max_depth=10)
+    assert interrupted.aborted and interrupted.depth > 0
+    assert ag.evaluator.stack.depth == 0 and not ag.eval_faults
 
-
-def test_get_move_never_plays_torn_pv(agent, monkeypatch):
-    """A partial result can contain two legal moves. Play the committed one."""
-    ag, diags = agent
-    state = GameState.from_fen(STARTPOS)
+    # Start both searches with empty history and an empty transposition table.
+    ag.searcher.new_game()
     ag.evaluator.set_root(state.board)
-    full = ag.searcher.search(state, max_depth=4)
-    assert full.pv and all(m != 0 for m in full.pv)
-    committed = full.pv[0]
-    n = generate_legal(state.board, _buf)
-    torn = next(_buf[i] for i in range(n) if _buf[i] != committed)
+    completed = ag.searcher.search(state, max_depth=interrupted.depth)
+    assert interrupted.pv == completed.pv
+    assert interrupted.move == completed.move == completed.pv[0]
+    assert interrupted.score == completed.score
 
-    def torn_search(*a, **k):
-        res = SearchResult()
-        res.move = torn  # an aborted iteration's torn candidate
-        res.pv = list(full.pv)
-        res.partial = True
-        res.aborted = True
-        res.depth = full.depth
-        res.score = full.score
-        return res
 
-    monkeypatch.setattr(ag.searcher, "search", torn_search)
-    uci = ag.get_move(STARTPOS, 5000)
-    assert uci == move_to_uci(committed), (
-        f"played torn-PV {uci}; committed PV head is {move_to_uci(committed)}"
-    )
+def test_get_move_prefers_the_last_completed_line(agent, monkeypatch):
+    ag, diags = agent
+    generate_legal(Board.from_fen(STARTPOS), _buf)
+    candidate, committed = _buf[:2]
+    result = SearchResult(move=candidate, pv=[committed], partial=True, aborted=True)
+    monkeypatch.setattr(ag.searcher, "search", lambda *a, **kw: result)
+    assert ag.get_move(STARTPOS, 5000) == move_to_uci(committed)
     assert any(d.get("event") == "pv_guard" for d in diags)
 
-    # Without a completed iteration, any legal move is playable.
-    def all_aborted(*a, **k):
-        res = SearchResult()
-        res.move = torn
-        res.partial = True
-        res.aborted = True
-        return res
-
-    monkeypatch.setattr(ag.searcher, "search", all_aborted)
+    result.pv = []
     ag.state = None
-    assert ag.get_move(STARTPOS, 5000) in legal_uci(Board.from_fen(STARTPOS))
+    assert ag.get_move(STARTPOS, 5000) == move_to_uci(candidate)
 
 
 def test_get_move_on_terminal_draw_root_returns_legal(agent):
@@ -359,46 +294,3 @@ def test_evaluator_fault_degrades_to_simple_eval(agent, monkeypatch):
     assert ag.eval_faults >= 1
     assert not np.any(ag.searcher.tt.clusters)
     assert any(d.get("reason") == "fallback:evaluator_fault" for d in diags)
-
-
-# Terminal agreement with the referee ordering
-
-
-@pytest.mark.parametrize(
-    "fen,expected",
-    [
-        (MATE_FEN, ("black", "checkmate")),
-        (STALEMATE_FEN, ("draw", "stalemate")),
-        (INSUFFICIENT_FEN, ("draw", "insufficient_material")),
-        (FIFTY_FEN, ("draw", "fifty_moves")),
-        (CAP_FEN, ("draw", "ply_cap")),
-        # mate beats the ply cap (referee checks outcome first)
-        (MATE_AT_CAP_FEN, ("black", "checkmate")),
-    ],
-)
-def test_referee_terminal_ordering(fen, expected):
-    state = GameState.from_fen(fen)
-    assert referee_terminal(state) == expected
-    # cross-check with python-chess where it has a concept
-    board = chess.Board(fen)
-    if expected[1] == "checkmate":
-        assert board.is_checkmate()
-    elif expected[1] == "stalemate":
-        assert board.is_stalemate()
-    elif expected[1] == "insufficient_material":
-        assert board.is_insufficient_material()
-    elif expected[1] == "fifty_moves":
-        assert board.is_fifty_moves()
-    elif expected[1] == "ply_cap":
-        assert board.ply() >= 600
-        assert board.outcome() is None  # python-chess has no cap; referee adds it
-
-
-def test_threefold_agrees_with_referee():
-    state = GameState.from_fen(STARTPOS)
-    b = chess.Board()
-    for uci in ("g1f3", "g8f6", "f3g1", "f6g8") * 2:
-        state.apply_own_uci(uci)
-        b.push_uci(uci)
-    assert referee_terminal(state) == ("draw", "threefold_repetition")
-    assert b.is_repetition(3)

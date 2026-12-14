@@ -1,6 +1,6 @@
 # AI Chessathon
 
-My Warwick team, **Miskeen**, [finished second in Final Qualification](assets/leaderboard.png). We scored **10/13** with eight wins, four draws and one loss.
+In September 2026 my Warwick team, **Miskeen**, [finished second in Final Qualification](assets/leaderboard.png). We scored **10/13** with eight wins, four draws and one loss.
 
 I built the engine to run on one AMD EPYC core with 2 GB of RAM, no GPU and no network. The entire submission had to fit in 50 MB. With two minutes per side and half a second added per move, I had to weigh the cost of evaluating a position against the extra moves I could search in that time.
 
@@ -41,7 +41,7 @@ The [trainer](training/train.py) predicts `P(win) + ½P(draw)` for the player to
 
 Training version 3 corrects how mirrored pawn threats share weights. Start a new training run if you have an older checkpoint. Existing RXF1 exports still use the same feature layout.
 
-To load a trained export, call [`engine.agent_rx.init("pilot.rxf1")`](engine/agent_rx.py) before starting the clock. That adapter uses Python search. [`CompiledSearcher`](engine/kernels/driver.py) runs the recursive search in Numba. Run `make test` for the default checks or `make test-deep` for extended move counts and interruption tests.
+To load a trained export, call [`engine.agent_rx.init("pilot.rxf1")`](engine/agent_rx.py) before starting the clock. That adapter uses Python search. [`CompiledSearcher`](engine/kernels/driver.py) runs the recursive search in Numba. Run `make test` for the default checks. `make test-deep` runs the longer board, move generation, evaluator and search interruption checks.
 
 ## Licence and credits
 

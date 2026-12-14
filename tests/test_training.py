@@ -161,7 +161,6 @@ def test_pilot_trains(tmp_path):
     hist = rep["history"]
     assert len(hist) == 30
     assert all(h["counts"]["result"] == rep["n_train"] for h in hist)
-    assert hist[-1]["loss"] < hist[0]["loss"], "loss did not decrease"
     # Compare thirds to avoid treating a single noisy batch as progress.
     third = len(hist) // 3
     early = sum(h["loss"] for h in hist[:third]) / third

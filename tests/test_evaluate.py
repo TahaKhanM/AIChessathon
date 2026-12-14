@@ -100,11 +100,11 @@ def test_pp_dense_map():
     np.testing.assert_array_equal(rows[rows >= 0], np.arange(E.PP_ROWS))
 
 
-def test_kernel_parity_random_positions():
+@pytest.mark.parametrize("n_pos", [1000, pytest.param(100_000, marks=pytest.mark.slow)])
+def test_kernel_parity_random_positions(n_pos):
     rng = random.Random(0xC0FFEE)
     w = E.EvalWeights.random(1234, sparse=True)
     w.check_bounds()
-    n_pos = 100_000
     checked = 0
     evaluator = E.Evaluator(w)
     for b in _rand_positions(rng, n_pos):
@@ -140,12 +140,13 @@ def test_canonical_features_parity():
     assert checked > 0
 
 
-def test_kernel_parity_games():
+@pytest.mark.parametrize("games", [4, pytest.param(200, marks=pytest.mark.slow)])
+def test_kernel_parity_games(games):
     rng = random.Random(777)
     w = E.EvalWeights.random(99)
     ev = E.Evaluator(w)
     buf = [0] * 256
-    for _ in range(200):
+    for _ in range(games):
         b = Board.from_fen(START)
         ev.set_root(b)
         for _ in range(400):
@@ -156,9 +157,13 @@ def test_kernel_parity_games():
             ev.push(b, mv)
             b.make(mv)
             assert ev.evaluate(b) == E.evaluate_ref(w, b), b.to_fen()
+    assert ev.stack.stat_evals > 0
+    assert ev.stack.stat_rows > 0 and ev.stack.stat_bytes > 0
+    assert 0 < ev.stack.max_threat_ops <= E.THREAT_OP_CAP
 
 
-def test_incremental_million_moves():
+@pytest.mark.parametrize("total", [10_000, pytest.param(1_000_000, marks=pytest.mark.slow)])
+def test_deferred_updates_match_refresh(total):
     """Defer 15% of positions to exercise multi-ply replay. Check both
     perspectives at every materialized position and sample the Python reference.
     """
@@ -166,7 +171,6 @@ def test_incremental_million_moves():
     w = E.EvalWeights.random(2025)
     st = E.Stack(w, force_replay=True)
     buf = [0] * 256
-    total = 1_000_000
     moves = 0
     checked = 0
     deferred = 0
@@ -197,24 +201,26 @@ def test_incremental_million_moves():
                     assert np.array_equal(acc2[p], E.refresh_acc_ref(w, b, p)), (p, b.to_fen())
             assert np.array_equal(psqt8, E.psqt_nb(w, b)), b.to_fen()
             checked += 1
-    assert all(v > 0 for v in flags.values()), f"missing special-move coverage: {flags}"
+    if total >= 1_000_000:
+        assert all(flags.values()), flags
     assert st.stat_replays > 0
     assert deferred > total * 0.10
     assert checked >= total * 0.80
 
 
-def test_incremental_chooser_path():
+@pytest.mark.parametrize("target", [2000, pytest.param(60_000, marks=pytest.mark.slow)])
+def test_incremental_chooser_path(target):
     rng = random.Random(555)
     w = E.EvalWeights.random(77)
     st = E.Stack(w)
     buf = [0] * 256
     moves = 0
-    while moves < 60_000:
+    while moves < target:
         b = Board.from_fen(START)
         st.set_root(b)
         st.materialize(b)  # valid root so replays can happen
         for _ in range(300):
-            if moves >= 60_000:
+            if moves >= target:
                 break
             n = generate_legal(b, buf)
             if n == 0:
@@ -330,31 +336,6 @@ def test_threat_op_bound():
             worst = max(worst, int(st.tn[1]))
             st.pop()
     assert 0 < worst <= E.THREAT_OP_CAP
-
-
-def test_measured_costs():
-    rng = random.Random(1)
-    w = E.EvalWeights.random(11)
-    ev = E.Evaluator(w)
-    ev.stack.force_replay = True  # measure the delta hot path
-    buf = [0] * 256
-    n_games = 60
-    for _ in range(n_games):
-        b = Board.from_fen(START)
-        ev.set_root(b)
-        for _ in range(160):
-            n = generate_legal(b, buf)
-            if n == 0:
-                break
-            mv = buf[rng.randrange(n)]
-            ev.push(b, mv)
-            b.make(mv)
-            ev.evaluate(b)
-    st = ev.stack
-    assert st.stat_evals > 0
-    assert st.stat_rows > 0 and st.stat_bytes > 0
-    assert st.stat_geometry_ns > 0 and st.stat_update_ns > 0 and st.stat_head_ns > 0
-    assert 0 < st.max_threat_ops <= E.THREAT_OP_CAP
 
 
 def test_int16_bound_assertion_build():

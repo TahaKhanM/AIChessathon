@@ -1,202 +1,101 @@
-"""Time allocation, deadlines and cancellation."""
+"""Search budgets and the deadline checked inside recursion."""
 
-from __future__ import annotations
-
-import time
+from itertools import product
 from types import SimpleNamespace
 
-from engine.agent_rx import committed_move
 from engine.clock import (
     MTG_CAP,
     MTG_FLOOR,
     Deadline,
+    IterationScaler,
     SoftAllocator,
     SoftScaler,
     TimeAllocator,
     estimated_moves_to_go,
     hard_deadline_ns,
+    make_objmode_clock,
     measure_unwind_ns,
     now_ns,
 )
 from engine.kernels.nclock import clock_ns
-from engine.movegen import generate_legal
-from engine.state import GameState
-
-START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 
-def test_horizon_is_not_three_hundred_moves() -> None:
-    """The absolute ply cap is a poor estimate of remaining moves."""
-    for ply in (0, 12, 20, 40):
-        est = estimated_moves_to_go(ply)
-        assert MTG_FLOOR <= est <= MTG_CAP, (ply, est)
-        assert est < 80, (ply, est)
+def test_remaining_moves_decrease_with_ply():
+    estimates = [estimated_moves_to_go(ply) for ply in range(601)]
+    assert estimates[0] == MTG_CAP == 38
+    assert estimates[-1] >= MTG_FLOOR
+    assert estimates == sorted(estimates, reverse=True)
 
 
-def test_remaining_moves_is_nonincreasing() -> None:
-    prev = estimated_moves_to_go(0)
-    for ply in range(1, 601):
-        cur = estimated_moves_to_go(ply)
-        assert cur <= prev, (ply, cur, prev)
-        assert cur >= MTG_FLOOR
-        prev = cur
+def test_neural_budget_does_not_spend_the_next_increment():
+    allocator = SoftAllocator()
+    opening = allocator.allocate(120_000, 500, 12)
+    assert opening == allocator.allocate(120_000, 0, 12)
+    assert opening.soft_ns > 1_500_000_000
+    assert opening.hard_ns > 2_500_000_000
+    panic = allocator.allocate(1_200, 500, 80)
+    assert panic.soft_ns <= 250_000_000
 
 
-def test_opening_hard_is_seconds_not_subsecond() -> None:
-    """The opening should receive several seconds of a 120 s budget."""
-    alloc = SoftAllocator().allocate(120_000, 500, 12)
-    hard_ms = alloc.hard_ns / 1e6
-    soft_ms = alloc.soft_ns / 1e6
-    assert alloc.estimated_moves <= MTG_CAP
-    assert hard_ms > 2_500, hard_ms
-    assert soft_ms > 1_500, soft_ms
-    assert soft_ms <= hard_ms <= 120_000
-
-
-def test_increment_is_not_added_to_this_move() -> None:
-    a = SoftAllocator()
-    with_inc = a.allocate(120_000, 500, 0)
-    no_inc = a.allocate(120_000, 0, 0)
-    # Upcoming increment is not spendable. Hard/soft at a full clock must
-    # match whether or not an increment is advertised.
-    assert with_inc.hard_ns == no_inc.hard_ns
-    assert with_inc.soft_ns == no_inc.soft_ns
-    # Hard must not exceed time already on the clock.
-    assert with_inc.hard_ns <= 120_000 * 1_000_000
-
-
-def test_hard_never_exceeds_remaining_clock() -> None:
-    a = SoftAllocator()
-    for left, ply in ((120_000, 0), (8_000, 80), (900, 200), (50, 400)):
-        alloc = a.allocate(left, 500, ply)
-        assert 0 <= alloc.soft_ns <= alloc.hard_ns
-        assert alloc.hard_ns <= max(1, left) * 1_000_000
-
-
-def test_reserve_is_a_real_remaining_time_floor() -> None:
-    a = SoftAllocator()
-    unwind_ms = a.unwind_margin_ns / 1e6
-    for left in (120_000, 20_000, 5_000, 900, 300, 150, 108, 100, 50, 1):
-        for overhead in (0.0, 40.0):
-            alloc = a.allocate(left, 500, 0, overhead_ms=overhead)
-            floor = max(0.0, left - a.reserve_ms - overhead - unwind_ms)
-            assert alloc.hard_ns <= floor * 1_000_000, (left, overhead, alloc.hard_ns)
-            assert 0 <= alloc.soft_ns <= alloc.hard_ns
-    zero = a.allocate(50, 500, 0)
-    assert zero.hard_ns == 0 and zero.soft_ns == 0
-    # the floor is monotonic: less clock never gets a bigger wall
-    prev = None
-    for left in (120_000, 8_000, 900, 150, 50):
-        alloc = a.allocate(left, 500, 80)
-        if prev is not None:
-            assert alloc.hard_ns <= prev
-        prev = alloc.hard_ns
-
-
-def test_short_clock_without_increment_keeps_a_soft_limit() -> None:
+def test_clock_reserve_survives_overhead_and_panic():
+    # The classical driver subtracts the unwind time after allocation.
     for allocator in (TimeAllocator(), SoftAllocator()):
-        budget = allocator.allocate(1000, 0, 0)
-        assert 0 < budget.soft_ns <= budget.hard_ns
+        unwind = allocator.unwind_margin_ns if isinstance(allocator, SoftAllocator) else 0
+        for ply, overhead, increment in product((0, 80, 400), (0, 40), (0, 500)):
+            previous = 120_000_000_000
+            for left in (120_000, 8000, 1000, 300, 150, 108, 100, 80, 50, 0):
+                available = max(0, (left - allocator.reserve_ms - overhead) * 1e6 - unwind)
+                budget = allocator.allocate(left, increment, ply, overhead_ms=overhead)
+                assert 0 <= budget.soft_ns <= budget.hard_ns <= available
+                if available:
+                    assert budget.soft_ns > 0
+                assert budget.hard_ns <= previous
+                previous = budget.hard_ns
 
 
-def test_expired_deadline_at_clock_origin() -> None:
+def test_scaler_extends_on_instability_and_score_drop():
+    for scaler in (IterationScaler(), SoftScaler()):
+        unstable = scaler.scale(
+            depth=10,
+            stable_iters=0,
+            score_drop_cp=80,
+            best_move_node_fraction=0.15,
+            contender_gap_cp=5,
+        )
+        stable = scaler.scale(
+            depth=10,
+            stable_iters=8,
+            score_drop_cp=-50,
+            best_move_node_fraction=0.95,
+            contender_gap_cp=200,
+        )
+        assert unstable > 1.0 > stable
+
+
+def test_deadline_polls_on_mask_and_stays_expired():
+    samples = iter([0, 101])
+    deadline = Deadline(hard_ns=100, check_mask=3, now=lambda: next(samples))
+    assert not any(deadline.poll() for _ in range(4))
+    assert deadline.poll() and deadline.poll()
+    assert deadline.clock_reads == 2 and deadline.nodes == 5
+    assert deadline.overrun_ns == 1
     assert Deadline.after_ms(0, now=lambda: 0).poll()
 
 
-def test_panic_spends_less_than_increment() -> None:
-    alloc = SoftAllocator().allocate(1_200, 500, 80)
-    assert alloc.soft_ns / 1e6 <= 250.0
-    assert alloc.hard_ns / 1e6 < 1_200
+def test_deadline_reserves_the_longest_unwind(monkeypatch):
+    # One warm-up followed by two measured unwinds lasting 8 and 3 ns.
+    times = iter((0, 8, 10, 13))
+    monkeypatch.setattr("engine.clock.time", SimpleNamespace(monotonic_ns=times.__next__))
+    margin = measure_unwind_ns(lambda: None, reps=2)
+    assert margin == 8
+    assert hard_deadline_ns(100, now=lambda: 20, unwind_margin_ns=margin) == 112
+    assert hard_deadline_ns(5, now=lambda: 20, unwind_margin_ns=margin) == 20
 
 
-def test_scaler_extends_on_instability_and_score_drop() -> None:
-    sc = SoftScaler()
-    unstable = sc.scale(
-        depth=10,
-        stable_iters=0,
-        score_drop_cp=80,
-        best_move_node_fraction=0.15,
-        contender_gap_cp=5,
-    )
-    stable = sc.scale(
-        depth=10,
-        stable_iters=8,
-        score_drop_cp=-50,
-        best_move_node_fraction=0.95,
-        contender_gap_cp=200,
-    )
-    assert unstable > 1.0
-    assert stable < 1.0
-
-
-def test_committed_move_never_plays_torn_pv() -> None:
-    """Fail if an aborted iteration's root_best replaces a completed PV head."""
-    fallback = 0x1111
-    completed = 0x2222
-    torn = 0x3333
-    result = SimpleNamespace(
-        move=torn,
-        pv=[completed, 0x4444],
-        aborted=True,
-        partial=True,
-    )
-    assert committed_move(result, fallback) == completed
-    empty = SimpleNamespace(move=0, pv=[], aborted=True, partial=True)
-    assert committed_move(empty, fallback) == fallback
-    ok = SimpleNamespace(move=completed, pv=[completed], aborted=False, partial=False)
-    assert committed_move(ok, fallback) == completed
-
-
-def test_deadline_polls_monotonic_wall_not_nodes() -> None:
-    samples = iter([0, 10**12])
-    deadline = Deadline(hard_ns=100, check_mask=3, now=lambda: next(samples))
-    assert not any(deadline.poll() for _ in range(4))
-    assert deadline.poll()
-    assert deadline.stop
-    assert deadline.clock_reads == 2
-    assert deadline.nodes == 5
-
-
-def test_hard_deadline_ns_subtracts_unwind_and_not_increment() -> None:
-    t0 = 1_000_000_000
-
-    def frozen() -> int:
-        return t0
-
-    hard = hard_deadline_ns(5_000_000_000, now=frozen, unwind_margin_ns=8_000_000)
-    assert hard == t0 + 5_000_000_000 - 8_000_000
-
-
-def test_unwind_margin_dominates_measured_tail() -> None:
-    gs = GameState.from_fen(START)
-    buf = [0] * 256
-    line = []
-    for _ in range(16):
-        if not generate_legal(gs.board, buf):
-            break
-        line.append(buf[0])
-        gs.board.make(buf[0])
-    for _ in line:
-        gs.board.unmake()
-
-    def unwind_once() -> None:
-        for move in line:
-            gs.board.make(move)
-        for _ in line:
-            gs.board.unmake()
-
-    worst = measure_unwind_ns(unwind_once, reps=24)
-    assert gs.board.to_fen() == START
-    assert 0 < worst < 8_000_000
-
-
-def test_compiled_clock_is_monotonic() -> None:
-    before = clock_ns()
-    assert clock_ns() >= before > 0
-
-
-def test_now_ns_is_monotonic() -> None:
-    a = now_ns()
-    time.sleep(0.001)
-    b = now_ns()
-    assert b > a
+def test_clock_bridges_are_monotonic():
+    # The reference bridge must return a timestamp in Python's clock epoch.
+    bridge = make_objmode_clock()
+    before = now_ns()
+    assert before <= bridge() <= now_ns()
+    compiled = clock_ns()
+    assert clock_ns() >= compiled > 0

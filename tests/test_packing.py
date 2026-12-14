@@ -55,6 +55,7 @@ def test_exhaustive_small_widths(bits: int) -> None:
     assert M.unpack_signed(blob, len(triples), bits).tolist() == triples
 
 
+@pytest.mark.slow
 def test_random_9bit_ten_million() -> None:
     rng = _rng(20260911)
     total = 0
@@ -84,6 +85,8 @@ def test_codec_rejects() -> None:
             unpack(b"\xff", 1, 6)
     with pytest.raises(TypeError):
         M.pack_signed([1.5], 9)
+    with pytest.raises(ValueError):
+        M.pack_signed(np.array([2**64 - 1], dtype=np.uint64), 9)
     with pytest.raises(ValueError):
         M.pack_signed([0], 1)  # bits out of [2, 16]
 
@@ -142,28 +145,20 @@ def test_model_roundtrip_sizes(packed: bool) -> None:
     model["psq"].fill(255)
     model["thr"].fill(-63)
     model["pp"].fill(31)
+    # Include mixed signs and byte alignments in both storage formats.
+    rng = np.random.default_rng(11)
+    for name, limit in (("bias", 2040), ("psq", 255), ("thr", 63), ("pp", 31)):
+        sample = model[name][:128]
+        sample[:] = rng.integers(-limit, limit + 1, sample.shape, dtype=sample.dtype)
     blob = M.write_model(model, packed=packed)
     accounting = "reference_packed_accounting" if packed else "reference_raw_accounting"
     meta = json.dumps(model["_meta"], sort_keys=True).encode()
     assert len(blob) == M.HEADER_BYTES + len(meta) + ARCH[accounting]["numeric_payload_bytes"]
     decoded = M.read_model(blob)
     assert decoded["_meta"] == model["_meta"]
-    for name in ("psq", "thr", "pp", "bias", "head_w3", "psqt_w"):
-        np.testing.assert_array_equal(decoded[name], model[name], strict=True)
-
-
-def test_model_random_roundtrip() -> None:
-    rng = _rng(11)
-    m = _zeroed_model()
-    m["bias"] = rng.integers(-2040, 2041, 512).astype(np.int16)
-    m["psq"] = rng.integers(-255, 256, (9216, 512)).astype(np.int16)
-    # only a slice randomized to keep the 30M-value pack quick
-    m["thr"][:1024] = rng.integers(-63, 64, (1024, 512)).astype(np.int8)
-    m["pp"] = rng.integers(-31, 32, (1488, 512)).astype(np.int8)
-    blob = M.write_model(m, packed=True)
-    back = M.read_model(blob)
-    for name in ("bias", "psq", "thr", "pp", "head_w1", "head_b3", "psqt_w"):
-        np.testing.assert_array_equal(back[name], m[name])
+    for name, value in model.items():
+        if name != "_meta":
+            np.testing.assert_array_equal(decoded[name], value, strict=True)
 
 
 def test_model_header_and_hash_validation() -> None:
@@ -206,17 +201,6 @@ def test_model_rejects_invalid_output_transform(meta):
         M.write_model(_zeroed_model(_meta=meta))
 
 
-def test_pack_chunks_and_unsigned_overflow(monkeypatch):
-    monkeypatch.setattr(M, "DECODE_CHUNK_FIELDS", 8)
-    for bits in (6, 7, 9, 16):
-        values = np.arange(-10, 11, dtype=np.int32)
-        blob = M.pack_signed(values, bits)
-        assert blob == M.pack_signed_slow(values.tolist(), bits)
-        np.testing.assert_array_equal(M.unpack_signed(blob, len(values), bits), values)
-    with pytest.raises(ValueError):
-        M.pack_signed(np.array([2**64 - 1], dtype=np.uint64), 9)
-
-
 def test_model_rejects_out_of_range_before_narrowing():
     model = _zeroed_model()
     model["bias"] = np.full(F.CHANNELS, 0.5)
@@ -229,7 +213,8 @@ def test_model_rejects_out_of_range_before_narrowing():
 
 
 @pytest.mark.parametrize("bits", [6, 7, 9, 16])
-def test_vector_packing_matches_scalar(bits):
+def test_vector_packing_matches_scalar_across_chunks(bits, monkeypatch):
+    monkeypatch.setattr(M, "DECODE_CHUNK_FIELDS", 8)
     lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
     values = [0, 1, -1, lo, hi, *range(lo, lo + 40), *_rng(7).integers(lo, hi + 1, 1000).tolist()]
     packed = M.pack_signed(values, bits)

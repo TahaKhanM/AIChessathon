@@ -28,25 +28,13 @@ def test_datav2_families_are_registered():
             assert abs(u - u400) > 0.05
 
 
-def test_placeholder_still_exists_for_unversioned_cp():
-    assert DEFAULT_CP_CALIBRATION.name in CALIBRATIONS
-    assert abs(cp_to_u(0.0, None) - 0.5) < 1e-12
-
-
-@pytest.mark.parametrize("calibration_id", [None, "", *CALIBRATIONS])
-def test_sentinel_raises_on_every_calibration(calibration_id):
-    assert SENTINEL_SKIP == 32002
-    assert is_sentinel_skip(32002)
-    with pytest.raises(SentinelError):
-        cp_to_u(SENTINEL_SKIP, calibration_id)
-
-
-def test_real_scores_still_decode():
-    """The guard must reject ONLY the sentinel, not scores adjacent to it."""
+def test_skip_sentinel_is_distinct_from_real_scores():
+    assert SENTINEL_SKIP == 32002 and is_sentinel_skip(32002)
+    for calibration in (None, "", *CALIBRATIONS):
+        with pytest.raises(SentinelError):
+            cp_to_u(SENTINEL_SKIP, calibration)
     assert cp_to_u(0, None) == pytest.approx(0.5)
-    assert 0.0 <= cp_to_u(30000, None) <= 1.0
-    assert 0.0 <= cp_to_u(32001, None) <= 1.0
-    assert 0.0 <= cp_to_u(-30000, None) <= 1.0
+    assert 0.0 <= cp_to_u(-30000, None) < 0.5 < cp_to_u(32001, None) <= 1.0
 
 
 def test_batch_rejects_sentinel_rows():

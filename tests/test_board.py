@@ -40,15 +40,10 @@ def test_start_fen_roundtrip() -> None:
 
 def test_zobrist_matches_full_recompute_after_e4() -> None:
     board = Board.from_fen(START_FEN)
+    before = snapshot(board)
     _apply_uci(board, "e2e4")
     assert board.key == board.compute_key()
     assert board.to_fen() == "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
-
-
-def test_make_unmake_restores_start() -> None:
-    board = Board.from_fen(START_FEN)
-    before = snapshot(board)
-    _apply_uci(board, "e2e4")
     board.unmake()
     assert snapshot(board) == before
 
@@ -106,11 +101,12 @@ def test_null_move_roundtrip_clears_ep_without_consuming_game_ply() -> None:
     assert snapshot(board) == before
 
 
-def test_make_unmake_roundtrip_one_million_moves() -> None:
+@pytest.mark.parametrize("target", [2000, pytest.param(1_000_000, marks=pytest.mark.slow)])
+def test_make_unmake_random_games(target: int) -> None:
     rng = random.Random(20260911)
     moves_buf = np.empty(256, dtype=np.uint32)
     restored = 0
-    while restored < 1_000_000:
+    while restored < target:
         board = Board.from_fen(START_FEN)
         before = snapshot(board)
         ply = 0
@@ -125,14 +121,11 @@ def test_make_unmake_roundtrip_one_million_moves() -> None:
             ply -= 1
             restored += 1
         assert snapshot(board) == before
-        np.testing.assert_array_equal(board.bitboards, before.bitboards)
-        np.testing.assert_array_equal(board.mailbox, before.mailbox)
 
 
 @pytest.mark.parametrize(
     "fen,uci",
     [
-        (START_FEN, "e2e4"),
         ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", "e1g1"),
         ("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", "e1c1"),
         ("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", "d7c8q"),

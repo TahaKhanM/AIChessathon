@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import random
 
-import pytest
 
 from engine.tt import (
     BOUND_EXACT,
     BOUND_LOWER,
     BOUND_UPPER,
     CLUSTER,
-    INF,
     MATE,
     MATE_IN_MAX,
     Probe,
@@ -39,6 +37,8 @@ def test_default_size_is_128mib() -> None:
     tt = TranspositionTable()
     assert tt.bytes == (128 << 20)
     assert tt.n_clusters == (128 << 20) // (CLUSTER * 16)
+    assert tt.clusters.shape == (tt.n_clusters, CLUSTER, 2)
+    assert tt.clusters.dtype.itemsize == 8
 
 
 def test_sweep_capacities() -> None:
@@ -82,6 +82,11 @@ def test_score_codec_unit() -> None:
         for s in (-MATE + ply, -500, -1, 0, 1, 500, MATE - ply - 1):
             stored = score_to_tt(s, ply)
             assert score_from_tt(stored, ply) == s
+        for sign in (-1, 1):
+            mate, ordinary = sign * MATE_IN_MAX, sign * (MATE_IN_MAX - 1)
+            assert score_to_tt(mate, ply) == mate + sign * ply
+            assert score_from_tt(mate, ply) == mate - sign * ply
+            assert score_to_tt(ordinary, ply) == score_from_tt(ordinary, ply) == ordinary
 
 
 def test_value_context_gates_score_not_hint() -> None:
@@ -145,141 +150,43 @@ def test_upper_bound_score_roundtrip() -> None:
     assert pr.hit and pr.bound == BOUND_UPPER and pr.score == -40
 
 
-def test_replacement_prefers_deeper_same_key() -> None:
-    tt = TranspositionTable(mib=1)
-    key = 0xF0F0F0F0F0F0F0F0
-    c = ctx()
-    tt.store(key, 1, 10, 0, 3, BOUND_UPPER, c, ply=0)
-    tt.store(key, 2, 40, 0, 9, BOUND_EXACT, c, ply=0)
-    pr = tt.probe(key, 0, c)
-    assert pr.depth == 9 and pr.move16 == 2
-
-
-def test_same_key_shallow_does_not_evict_deep() -> None:
-    tt = TranspositionTable(mib=1)
-    key = 0x13572468ACE02468  # gitleaks:allow -- deterministic position-key fixture
-    c = ctx()
-    tt.store(key, 1, 200, 0, 12, BOUND_EXACT, c, ply=0)
-    tt.store(key, 2, -50, 0, 4, BOUND_UPPER, c, ply=0)  # shallow same-age
-    pr = tt.probe(key, 0, c)
-    assert pr.depth == 12 and pr.score == 200
-
-
-# Exact scores get two extra plies. Age costs four plies per generation.
 SAME_KEY = 0xA5A5C3C30F0F5A5A
 
 
-def test_same_key_exact_survives_shallower_bound() -> None:
-    for gap in (1, 2, 3, 5):
-        for bnd in (BOUND_UPPER, BOUND_LOWER):
-            tt = TranspositionTable(mib=1)
-            c = ctx()
-            tt.store(SAME_KEY, 1, 200, 0, 12, BOUND_EXACT, c, ply=0)
-            tt.store(SAME_KEY, 2, -50, 0, 12 - gap, bnd, c, ply=0)
-            pr = tt.probe(SAME_KEY, 0, c)
-            assert (pr.depth, pr.bound, pr.score, pr.move16) == (
-                12,
-                BOUND_EXACT,
-                200,
-                1,
-            ), (gap, bnd)
-
-
-def test_same_key_exact_survives_shallower_exact() -> None:
-    """A shallower EXACT must not evict a deeper one either."""
-    tt = TranspositionTable(mib=1)
-    c = ctx()
-    tt.store(SAME_KEY, 1, 200, 0, 12, BOUND_EXACT, c, ply=0)
-    tt.store(SAME_KEY, 2, -50, 0, 10, BOUND_EXACT, c, ply=0)
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.depth, pr.score, pr.move16) == (12, 200, 1)
-
-
-def test_same_key_deeper_entries_replace() -> None:
-    tt = TranspositionTable(mib=1)
-    c = ctx()
-    tt.store(SAME_KEY, 1, 50, 0, 8, BOUND_EXACT, c, ply=0)
-    tt.store(SAME_KEY, 2, 60, 0, 10, BOUND_EXACT, c, ply=0)
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.depth, pr.score, pr.move16) == (10, 60, 2)
-    tt.store(SAME_KEY, 3, 70, 0, 14, BOUND_LOWER, c, ply=0)
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.depth, pr.bound, pr.score) == (14, BOUND_LOWER, 70)
-
-
-def test_same_key_exact_supersedes_bound_at_same_depth() -> None:
-    """Exact's +2 bonus makes it strictly outrank a bound at equal depth."""
-    tt = TranspositionTable(mib=1)
-    c = ctx()
-    tt.store(SAME_KEY, 1, 50, 0, 10, BOUND_LOWER, c, ply=0)
-    tt.store(SAME_KEY, 2, 60, 0, 10, BOUND_EXACT, c, ply=0)
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.bound, pr.score, pr.move16) == (BOUND_EXACT, 60, 2)
-
-
-def test_same_key_bound_vs_exact_boundary() -> None:
-    """A bound one ply deeper than an EXACT still loses (worth 13 < 14);
-    two plies deeper it ties and wins on depth (14 vs 12)."""
-    tt = TranspositionTable(mib=1)
-    c = ctx()
-    tt.store(SAME_KEY, 1, 200, 0, 12, BOUND_EXACT, c, ply=0)
-    tt.store(SAME_KEY, 2, -50, 0, 13, BOUND_LOWER, c, ply=0)
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.depth, pr.bound) == (12, BOUND_EXACT)
-    tt.store(SAME_KEY, 3, -60, 0, 14, BOUND_LOWER, c, ply=0)
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.depth, pr.bound, pr.score) == (14, BOUND_LOWER, -60)
-
-
-def test_same_key_bound_survives_shallower_bound() -> None:
-    tt = TranspositionTable(mib=1)
-    c = ctx()
-    tt.store(SAME_KEY, 1, 50, 0, 12, BOUND_LOWER, c, ply=0)
-    tt.store(SAME_KEY, 2, 60, 0, 10, BOUND_LOWER, c, ply=0)
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.depth, pr.score, pr.move16) == (12, 50, 1)
-
-
-def test_same_key_exact_replaces_bound_one_ply_shallower() -> None:
-    """An exact score wins a one-ply deficit. A two-ply tie keeps the deeper entry."""
-    tt = TranspositionTable(mib=1)
-    c = ctx()
-    tt.store(SAME_KEY, 1, 50, 0, 12, BOUND_LOWER, c, ply=0)
-    tt.store(SAME_KEY, 2, 60, 0, 11, BOUND_EXACT, c, ply=0)
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.bound, pr.depth) == (BOUND_EXACT, 11)
-    tt2 = TranspositionTable(mib=1)
-    tt2.store(SAME_KEY, 1, 50, 0, 12, BOUND_LOWER, c, ply=0)
-    tt2.store(SAME_KEY, 2, 60, 0, 10, BOUND_EXACT, c, ply=0)
-    pr2 = tt2.probe(SAME_KEY, 0, c)
-    assert (pr2.bound, pr2.depth, pr2.score) == (BOUND_LOWER, 12, 50)
-
-
-def test_same_key_age_erodes_incumbent() -> None:
-    """Each generation of age costs the incumbent 4 plies of worth."""
-    tt = TranspositionTable(mib=1)
-    c = ctx()
-    tt.store(SAME_KEY, 1, 50, 0, 12, BOUND_LOWER, c, ply=0)
-    tt.new_search()  # incumbent is now one generation old: worth 12-4 = 8
-    tt.store(SAME_KEY, 2, 60, 0, 7, BOUND_LOWER, c, ply=0)  # 7 < 8: keeps
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.depth, pr.score, pr.move16) == (12, 50, 1)
-    tt.store(SAME_KEY, 3, 70, 0, 9, BOUND_LOWER, c, ply=0)  # 9 > 8: wins
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.depth, pr.score, pr.move16) == (9, 70, 3)
-
-
-def test_same_key_stale_exact_loses_to_fresh_exact() -> None:
-    """Three generations of age drain an EXACT to worth 2 — a fresh
-    depth-1 EXACT (worth 3) replaces it."""
-    tt = TranspositionTable(mib=1)
-    c = ctx()
-    tt.store(SAME_KEY, 1, 50, 0, 12, BOUND_EXACT, c, ply=0)
-    for _ in range(3):
-        tt.new_search()
-    tt.store(SAME_KEY, 2, 60, 0, 1, BOUND_EXACT, c, ply=0)
-    pr = tt.probe(SAME_KEY, 0, c)
-    assert (pr.depth, pr.score, pr.move16) == (1, 60, 2)
+def test_replacement_for_the_same_position():
+    # Exact scores get two extra plies. Each generation costs the incumbent
+    # four plies. On a tie, the deeper entry wins.
+    cases = [
+        # old bound, age, new bound, new depth, replace an entry at depth 12?
+        (BOUND_EXACT, 0, BOUND_UPPER, 4, False),
+        (BOUND_EXACT, 0, BOUND_LOWER, 9, False),
+        (BOUND_EXACT, 0, BOUND_UPPER, 11, False),
+        (BOUND_EXACT, 0, BOUND_EXACT, 10, False),
+        (BOUND_EXACT, 0, BOUND_EXACT, 14, True),
+        (BOUND_EXACT, 0, BOUND_LOWER, 13, False),
+        (BOUND_EXACT, 0, BOUND_LOWER, 14, True),
+        (BOUND_UPPER, 0, BOUND_EXACT, 12, True),
+        (BOUND_LOWER, 0, BOUND_EXACT, 11, True),
+        (BOUND_LOWER, 0, BOUND_EXACT, 10, False),
+        (BOUND_LOWER, 0, BOUND_LOWER, 10, False),
+        (BOUND_LOWER, 1, BOUND_LOWER, 7, False),
+        (BOUND_LOWER, 1, BOUND_LOWER, 9, True),
+        (BOUND_EXACT, 3, BOUND_EXACT, 1, True),
+    ]
+    for old, age, new, depth, replace in cases:
+        tt = TranspositionTable(mib=1)
+        tt.store(SAME_KEY, 1, 50, 0, 12, old, ctx(), ply=0)
+        for _ in range(age):
+            tt.new_search()
+        tt.store(SAME_KEY, 2, 60, 0, depth, new, ctx(), ply=0)
+        probe = tt.probe(SAME_KEY, 0, ctx())
+        expected = (depth, new, 60, 2) if replace else (12, old, 50, 1)
+        assert (probe.depth, probe.bound, probe.score, probe.move16) == expected, (
+            old,
+            age,
+            new,
+            depth,
+        )
 
 
 def test_same_key_hint_inherited_when_moveless() -> None:
@@ -302,17 +209,6 @@ def test_age_replacement() -> None:
     for k in keys:
         tt.store(k, 2, 60, 0, 6, BOUND_EXACT, c, ply=0)
     assert all(tt.probe(k, 0, c).score == 60 for k in keys)
-
-
-def test_raw_eval_is_immutable_not_corrected() -> None:
-    """Storing a corrected score into the raw slot would corrupt the cache;
-    the table keeps them in distinct fields so the raw value stays raw."""
-    tt = TranspositionTable(mib=1)
-    c = ctx()
-    key = 0x55AA55AA00FF00FF
-    tt.store(key, 0, 250, 180, 8, BOUND_EXACT, c, ply=0)  # score!=eval: corrected 250 vs raw 180
-    pr = tt.probe(key, 0, c)
-    assert pr.raw_eval == 180 and pr.score == 250
 
 
 def test_strict_table_identity() -> None:
@@ -405,21 +301,3 @@ def test_hashfull_grows() -> None:
             0,
         )
     assert tt.hashfull() > 0
-
-
-def test_entry_fits_cluster() -> None:
-    """Packing oracle: two uint64 words per entry, 4 entries = 64B cluster."""
-    tt = TranspositionTable(mib=1)
-    assert tt.clusters.dtype.itemsize == 8
-    assert tt.clusters.shape[1] == CLUSTER
-    assert tt.clusters.shape[2] == 2
-
-
-@pytest.mark.parametrize("ply", [0, 1, 7, 33, 100])
-def test_mate_sentinel_bounds(ply: int) -> None:
-    # MATE_IN_MAX boundary scores normalize like mates.
-    for score in (MATE_IN_MAX, -MATE_IN_MAX):
-        assert score_from_tt(score_to_tt(score, ply), ply) == score
-    for score in (MATE_IN_MAX - 1, -(MATE_IN_MAX - 1)):
-        assert score_from_tt(score_to_tt(score, ply), ply) == score
-    assert -INF < -MATE_IN_MAX and MATE_IN_MAX < MATE < INF

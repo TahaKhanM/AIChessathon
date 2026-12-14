@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-import time
+from itertools import chain, repeat
 
 import chess
 import pytest
@@ -48,94 +48,57 @@ ABORT_FENS = (
     "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1",
     "8/2p5/3p4/1P6/8/4k3/8/4K3 w - - 0 1",
     "rnbq1bnr/pppkpppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQ - 0 1",
-    "8/8/8/8/8/5k2/8/3K3q b - - 0 1",
+    "8/8/8/8/8/5k2/8/3K3q w - - 0 1",
 )
 
 ABORTS_TARGET = 20_000
 TERMINAL_POSITIONS = 50_000
 
 
-def _far() -> int:
-    return time.monotonic_ns() + 10**12
-
-
 def _searcher(mib: int = 1, **kw) -> Searcher:
     return Searcher(tt=TranspositionTable(mib=mib), **kw)
 
 
-class _CommitTap:
-    """Capture committed moves when search extracts the completed line."""
+def _check_interruption(searcher, state, **limits):
+    """Record only the last completed line, before the next depth can alter it."""
+    original = searcher._extract_pv
+    completed = None
 
-    def __init__(self, s: Searcher) -> None:
-        self.s = s
-        self.calls: list[dict] = []
-        self._orig = s._extract_pv
-        s._extract_pv = self._wrapped  # type: ignore[method-assign]
-
-    def _wrapped(self, depth: int) -> list[int]:
-        pv = self._orig(depth)
-        self.calls.append(
-            {
-                "move": int(self.s.info.root_best),
-                "score": int(self.s.info.root_score),
-                "depth": int(depth),
-                "pv": list(pv),
-            }
-        )
+    def record(depth):
+        nonlocal completed
+        pv = original(depth)
+        completed = (depth, searcher.info.root_best, searcher.info.root_score, pv.copy())
         return pv
 
-    @property
-    def last(self) -> dict | None:
-        return self.calls[-1] if self.calls else None
-
-    def close(self) -> None:
-        self.s._extract_pv = self._orig  # type: ignore[method-assign]
-
-
-def _expected_fallback(gs: GameState, root_hint: int = 0) -> int:
-    """The move ``search()`` pre-establishes as the legal fallback."""
-    buf = [0] * MAX_MOVES
-    n = generate_legal(gs.board, buf)
-    fb = buf[0]
-    if root_hint:
-        for i in range(n):
-            if (buf[i] & 0x7FFF) == (root_hint & 0x7FFF):
-                fb = buf[i]
-                break
-    return fb
-
-
-def _assert_committed(res, tap: _CommitTap, gs: GameState, root_hint: int = 0) -> None:
-    last = tap.last
-    if last is None:
-        assert res.move == _expected_fallback(gs, root_hint), (
-            f"no completed iteration but played {move_to_uci(res.move)}; "
-            f"expected the legal fallback "
-            f"{move_to_uci(_expected_fallback(gs, root_hint))}"
-        )
-        assert res.depth == 0 and res.pv == []
-        return
-    assert res.move == last["move"], (
-        f"torn-PV: played {move_to_uci(res.move)}, committed "
-        f"{move_to_uci(last['move'])} at depth {last['depth']}"
-    )
-    assert res.pv == last["pv"], "aborted iteration overwrote the committed PV"
-    assert res.depth == last["depth"]
-    assert res.score == last["score"]
-
-
-def test_regression_abort_returns_committed_move_known_case() -> None:
-    """A stop at node 251 used to replace e2e4 with the incomplete b4f4."""
-    s = _searcher(4)
-    gs = GameState.from_fen(ENDGAME)
-    tap = _CommitTap(s)
+    before = snapshot(state.board)
+    undo_size = state.board._un
+    searcher._extract_pv = record
     try:
-        res = s.search(gs, node_limit=251, hard_ns=_far(), max_depth=10)
+        result = searcher.search(state, max_depth=10, **limits)
     finally:
-        tap.close()
-    assert res.aborted
-    assert tap.last is not None  # at least one iteration completed
-    _assert_committed(res, tap, gs)
+        searcher._extract_pv = original
+    assert snapshot(state.board) == before and state.board._un == undo_size
+    if completed is None:
+        moves = [0] * MAX_MOVES
+        generate_legal(state.board, moves)
+        assert result.move == (limits.get("root_hint") or moves[0])
+        assert result.depth == 0 and not result.pv and result.fallback_used
+    else:
+        assert (result.depth, result.move, result.score, result.pv) == completed
+    return result
+
+
+def test_endgame_interrupted_at_node_251():
+    """The incomplete b4f4 once displaced the committed e2e4 at this node."""
+    result = _check_interruption(_searcher(4), GameState.from_fen(ENDGAME), node_limit=251)
+    assert result.aborted and result.depth > 0
+
+
+def test_node_limit_stops_inside_an_iteration():
+    searcher = _searcher()
+    for limit in (1, 2, 17, 333):
+        result = _check_interruption(searcher, GameState.from_fen(KIWI), node_limit=limit)
+        assert result.aborted and result.nodes <= limit + 1
 
 
 @pytest.mark.parametrize(
@@ -156,21 +119,21 @@ def test_draw_decided_at_root(fen: str, reason: str, depth: int) -> None:
         assert gs.board.absolute_ply() == PLY_CAP
     assert referee_terminal(gs) == ("draw", reason)
     s = _searcher()
-    s._begin(gs, _far(), 0)
+    s._begin(gs, 0, 0)
     assert s._ab(depth, -INF, INF, 0, 1, 0) == DRAW
     assert s.info.nodes == 1
-    result = _searcher().search(gs, hard_ns=_far(), max_depth=depth)
+    result = _searcher().search(gs, max_depth=depth)
     assert result.score == DRAW
     assert result.depth == 0 and result.iterations == []
     assert chess.Move.from_uci(result.uci) in chess.Board(gs.board.to_fen()).legal_moves
 
 
-def test_mate_at_ply_cap_is_mate_not_draw() -> None:
+def test_mate_at_ply_cap() -> None:
     gs = GameState.from_fen(MATED_AT_CAP)
     assert gs.board.absolute_ply() == PLY_CAP
     assert referee_terminal(gs) == ("black", "checkmate")
     s = _searcher(1)
-    s._begin(gs, _far(), 0)
+    s._begin(gs, 0, 0)
     assert s._ab(3, -INF, INF, 0, 1, 0) == -MATE
 
 
@@ -180,7 +143,7 @@ def test_fifty_move_claim_on_mated_ply_is_mate() -> None:
     assert gs.board.halfmove >= 100
     assert referee_terminal(gs) == ("white", "checkmate")
     s = _searcher(1)
-    s._begin(gs, _far(), 0)
+    s._begin(gs, 0, 0)
     assert s._ab(3, -INF, INF, 0, 1, 0) == -MATE
 
 
@@ -189,7 +152,7 @@ def test_mate_in_one_at_the_cap_is_found() -> None:
     assert gs.board.absolute_ply() == PLY_CAP - 1
     assert referee_terminal(gs) is None
     s = _searcher(1)
-    s._begin(gs, _far(), 0)
+    s._begin(gs, 0, 0)
     nodes0 = s.info.nodes
     v = s._ab(3, -INF, INF, 0, 1, 0)
     assert s.info.nodes - nodes0 > 1  # a real search ran
@@ -203,7 +166,7 @@ def test_twofold_root_is_not_terminal() -> None:
         gs.apply_own_uci(u)
     assert referee_terminal(gs) is None  # twofold only
     s = _searcher(1)
-    s._begin(gs, _far(), 0)
+    s._begin(gs, 0, 0)
     nodes0 = s.info.nodes
     v = s._ab(3, -INF, INF, 0, 1, 0)
     assert s.info.nodes - nodes0 > 1  # real search, not a false draw claim
@@ -233,64 +196,46 @@ def test_abort_keeps_completed_move(target: int) -> None:
     """Interrupt both main and quiescence search with node and time limits."""
     rng = random.Random(0xB03F1)
     s = _searcher(4)
-    aborts = 0
-    with_committed = 0
+    path = []
+    s.on_make.append(lambda ply, move: path.append((ply, move)))
+    s.on_null.append(lambda ply: path.append((ply, 0)))
+
+    def undo(ply, move=0):
+        assert path.pop() == (ply, move)
+
+    s.on_unmake.append(undo)
+    s.on_unnull.append(undo)
     phases = set()
-    clock_aborts = 0
-    while aborts < target:
-        fen = rng.choice(ABORT_FENS)
-        gs = GameState.from_fen(fen)
-        buf = [0] * MAX_MOVES
-        n = generate_legal(gs.board, buf)
-        if n == 0:
-            continue
-        # ~1 trial in 9 uses an injected monotonic clock that jumps past the
-        # deadline mid-search — the same path a real 120+0.5 flag fall hits.
-        use_clock = rng.random() < 0.11
-        hint = buf[rng.randrange(n)] if rng.random() < 0.12 else 0
+    aborts = clock_aborts = committed = 0
+    moves = [0] * MAX_MOVES
+    for trial in range(target * 2):
+        state = GameState.from_fen(rng.choice(ABORT_FENS))
+        n = generate_legal(state.board, moves)
+        hint = rng.choice(moves[:n]) if trial % 8 == 0 else 0
+        use_clock = trial % 9 == 0
         if use_clock:
-            expire_after = rng.randint(6, 300)
-            base = time.monotonic_ns()
-            hard = base + 50_000_000
-            reads = {"n": 0}
-
-            def clock(
-                reads: dict = reads,
-                base: int = base,
-                hard: int = hard,
-                k: int = expire_after,
-            ) -> int:
-                reads["n"] += 1
-                return hard + 1 if reads["n"] >= k else base
-
-            srch = _searcher(4, now=clock)
-            kw = {"hard_ns": hard}
+            # Simulate a clock crossing the deadline partway through search.
+            s.now = chain(repeat(1, rng.randint(5, 100)), repeat(2)).__next__
+            limits = {"hard_ns": 2}
         else:
-            limit = rng.choice(
-                (
-                    rng.randint(1, 60),
-                    rng.randint(30, 300),
-                    rng.randint(200, 900),
-                )
-            )
-            srch = s
-            kw = {"node_limit": limit, "hard_ns": _far()}
-        tap = _CommitTap(srch)
-        try:
-            res = srch.search(gs, max_depth=10, root_hint=hint, **kw)
-        finally:
-            tap.close()
-        if not res.aborted:
+            limits = {"node_limit": rng.randint(1, rng.choice((60, 300, 900)))}
+        result = _check_interruption(s, state, root_hint=hint, **limits)
+        assert not path
+        if not result.aborted:
             continue
+        phases.add(s.info.phase)
+        clock_aborts += use_clock
+        committed += result.depth > 0
+        # The interrupted search left its table behind for the next turn.
+        followup = s.search(state, node_limit=48, max_depth=8)
+        assert followup.move in moves[:n] and not path
         aborts += 1
-        if use_clock:
-            clock_aborts += 1
-        phases.add(srch.info.phase)
-        _assert_committed(res, tap, gs, hint)
-        with_committed += tap.last is not None
+        if aborts == target:
+            break
+    assert aborts == target
     assert {1, 2} <= phases
-    assert 0 < clock_aborts < target
-    assert with_committed >= target // 2
+    assert 0 < clock_aborts < aborts
+    assert 0 < committed < aborts
 
 
 # referee_terminal() termination name -> REASONS bucket for the root note.
@@ -312,10 +257,11 @@ def _check_root(
 ) -> None:
     assert cb.is_valid(), cb.fen()
     expected = reference_outcome(cb)
+    assert referee_terminal(gs) == expected, cb.fen()
     reason = expected[1] if expected else "nonterminal"
     reasons[reason] = reasons.get(reason, 0) + 1
     before = {r: s.stats[r] for r in _TERMINAL_STATS}
-    s._begin(gs, _far(), 0)
+    s._begin(gs, 0, 0)
     score = s._ab(1, -INF, INF, 0, 1, 0)
     if expected is None:
         assert s.info.nodes > 1 and -MATE < score < MATE, cb.fen()
@@ -326,7 +272,7 @@ def _check_root(
         changed = {r: s.stats[r] - before[r] for r in before if s.stats[r] != before[r]}
         assert changed == {_ROOT_REASON[reason]: 1}, cb.fen()
     if check_driver:
-        result = s.search(gs, hard_ns=_far(), max_depth=1)
+        result = s.search(gs, max_depth=1)
         assert not result.aborted, cb.fen()
         if expected is None:
             assert result.depth >= 1, cb.fen()
@@ -401,7 +347,7 @@ def test_terminal_scores_match_referee(target: int) -> None:
                 cb.push_uci(u)
 
     # Long reversible games can reach both a repetition and the fifty-move limit.
-    for _ in range(40):
+    for _ in range(40 if target == TERMINAL_POSITIONS else 2):
         cb = chess.Board("8/8/8/8/3k4/8/3K4/3r3R w - - 0 1")
         gs = GameState.from_fen(cb.fen())
         while not cb.is_game_over() and cb.halfmove_clock < 160:
