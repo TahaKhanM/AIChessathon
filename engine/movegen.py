@@ -1,10 +1,8 @@
-"""Legal move generation, attacks, pins, castling and en passant.
-
-Differential tests cover pinned en passant, castling through check and
-all promotion types. Sliding attacks use ray bitboards and BETWEEN/LINE
-tables with LSB/MSB blocker isolation, without requiring PEXT."""
+"""Legal moves using ray bitboards and the first blocker on each ray."""
 
 from __future__ import annotations
+
+import numpy as np
 
 from engine.board import (
     BISHOP,
@@ -37,8 +35,14 @@ from engine.board import (
     move_to_uci,
 )
 
-_BUF = [0] * MAX_MOVES
+MoveBuffer = list[int] | np.ndarray
 _STACK = [[0] * MAX_MOVES for _ in range(128)]
+
+# Castling right, empty squares, transit square and king destination.
+_CASTLES = (
+    ((WKC, 0x60, 5, 6), (WQC, 0x0E, 3, 2)),
+    ((BKC, 0x60 << 56, 61, 62), (BQC, 0x0E << 56, 59, 58)),
+)
 
 BETWEEN: list[list[int]] = [[0] * 64 for _ in range(64)]
 LINE: list[list[int]] = [[0] * 64 for _ in range(64)]
@@ -46,6 +50,8 @@ ROOK_POS = [(0, 0)] * 64
 ROOK_NEG = [(0, 0)] * 64
 BISHOP_POS = [(0, 0)] * 64
 BISHOP_NEG = [(0, 0)] * 64
+ROOK_RAYS = [0] * 64
+BISHOP_RAYS = [0] * 64
 
 
 def _ray(sq: int, delta: int) -> int:
@@ -63,41 +69,22 @@ def _ray(sq: int, delta: int) -> int:
 def _init_lines() -> None:
     deltas = (1, -1, 8, -8, 9, 7, -7, -9)
     for a in range(64):
-        north = _ray(a, 8)
-        east = _ray(a, 1)
-        south = _ray(a, -8)
-        west = _ray(a, -1)
-        ne = _ray(a, 9)
-        nw = _ray(a, 7)
-        se = _ray(a, -7)
-        sw = _ray(a, -9)
-        ROOK_POS[a] = (north, east)
-        ROOK_NEG[a] = (south, west)
-        BISHOP_POS[a] = (ne, nw)
-        BISHOP_NEG[a] = (se, sw)
+        rays = {d: _ray(a, d) for d in deltas}
+        ROOK_POS[a] = (rays[8], rays[1])
+        ROOK_NEG[a] = (rays[-8], rays[-1])
+        BISHOP_POS[a] = (rays[9], rays[7])
+        BISHOP_NEG[a] = (rays[-7], rays[-9])
+        ROOK_RAYS[a] = rays[8] | rays[-8] | rays[1] | rays[-1]
+        BISHOP_RAYS[a] = rays[9] | rays[-9] | rays[7] | rays[-7]
         for d in deltas:
-            line = 0
-            s = a
-            while True:
-                n = _STEP[d + 9][s]
-                if n < 0:
-                    break
-                line |= 1 << n
-                s = n
-            s = a
-            while True:
-                n = _STEP[(-d) + 9][s]
-                if n < 0:
-                    break
-                line |= 1 << n
-                s = n
+            line = rays[d] | rays[-d] | (1 << a)
             between_acc = 0
             s = a
             while True:
                 n = _STEP[d + 9][s]
                 if n < 0:
                     break
-                LINE[a][n] = line | (1 << a)
+                LINE[a][n] = line
                 BETWEEN[a][n] = between_acc
                 between_acc |= 1 << n
                 s = n
@@ -157,36 +144,23 @@ def in_check(board: Board) -> bool:
     return square_attacked(board, board._king[us], us ^ 1, board._occ_all)
 
 
-def _pin_mask(board: Board) -> int:
-    us = board.side
-    them = us ^ 1
-    king = board._king[us]
-    occ = board._occ_all
-    us_occ = board._occ[us]
+def absolute_pins(board: Board, color: int, occ: int) -> int:
+    """Find sole blockers shielding a king, including during exchange analysis."""
+    bb = board._bb
+    them = color ^ 1
+    ksq = board._king[color]
+    own = board._occ[color]
+    tb = them * 6
+    snipers = (ROOK_RAYS[ksq] & (bb[tb + ROOK] | bb[tb + QUEEN])) | (
+        BISHOP_RAYS[ksq] & (bb[tb + BISHOP] | bb[tb + QUEEN])
+    )
+    snipers &= occ
     pinned = 0
-    rq = board._bb[them * 6 + ROOK] | board._bb[them * 6 + QUEEN]
-    bq = board._bb[them * 6 + BISHOP] | board._bb[them * 6 + QUEEN]
-    snipers = rq
     while snipers:
         s = (snipers & -snipers).bit_length() - 1
         snipers &= snipers - 1
-        df = (s & 7) - (king & 7)
-        dr = (s >> 3) - (king >> 3)
-        if df != 0 and dr != 0:
-            continue
-        blockers = occ & BETWEEN[king][s]
-        if blockers and blockers.bit_count() == 1 and blockers & us_occ:
-            pinned |= blockers
-    snipers = bq
-    while snipers:
-        s = (snipers & -snipers).bit_length() - 1
-        snipers &= snipers - 1
-        df = (s & 7) - (king & 7)
-        dr = (s >> 3) - (king >> 3)
-        if abs(df) != abs(dr) or df == 0:
-            continue
-        blockers = occ & BETWEEN[king][s]
-        if blockers and blockers.bit_count() == 1 and blockers & us_occ:
+        blockers = BETWEEN[ksq][s] & occ
+        if blockers and blockers.bit_count() == 1 and blockers & own:
             pinned |= blockers
     return pinned
 
@@ -236,29 +210,29 @@ def ep_zobrist(board: Board) -> int:
     return 0
 
 
-def _add(buf: list[int], n: int, move: int) -> int:
+def _add(buf: MoveBuffer, n: int, move: int) -> int:
     buf[n] = move
     return n + 1
 
 
 def _add_promos(
-    buf: list[int],
+    buf: MoveBuffer,
     n: int,
     frm: int,
     to: int,
     piece: int,
     captured: int,
-    flag_quiet: int,
-    flag_cap: int,
 ) -> int:
-    flag = flag_cap if captured != 15 else flag_quiet
+    flag = FLAG_PROMO_CAP if captured != 15 else FLAG_PROMO
     for promo in (QUEEN, ROOK, BISHOP, KNIGHT):
         buf[n] = encode_move(frm, to, promo, flag, piece, captured)
         n += 1
     return n
 
 
-def _gen_legal(board: Board, buf: list[int]) -> int:
+def generate_legal(board: Board, out: MoveBuffer) -> int:
+    """Write legal moves to a caller-owned buffer and return the number written."""
+    buf = out
     us = board.side
     them = us ^ 1
     bb = board._bb
@@ -267,11 +241,8 @@ def _gen_legal(board: Board, buf: list[int]) -> int:
     occ_us = board._occ[us]
     occ_them = board._occ[them]
     king = board._king[us]
-    checkers = 0
-    if PAWN_ATK[us][king] & bb[them * 6 + PAWN]:
-        checkers |= PAWN_ATK[us][king] & bb[them * 6 + PAWN]
-    if KNIGHT_ATK[king] & bb[them * 6 + KNIGHT]:
-        checkers |= KNIGHT_ATK[king] & bb[them * 6 + KNIGHT]
+    checkers = PAWN_ATK[us][king] & bb[them * 6 + PAWN]
+    checkers |= KNIGHT_ATK[king] & bb[them * 6 + KNIGHT]
     bq = bb[them * 6 + BISHOP] | bb[them * 6 + QUEEN]
     rq = bb[them * 6 + ROOK] | bb[them * 6 + QUEEN]
     if bq:
@@ -279,7 +250,7 @@ def _gen_legal(board: Board, buf: list[int]) -> int:
     if rq:
         checkers |= rook_attacks(king, occ) & rq
     ncheck = checkers.bit_count()
-    pinned = _pin_mask(board)
+    pinned = absolute_pins(board, us, occ)
     n = 0
     target = MASK64 ^ occ_us
     if ncheck == 1:
@@ -324,19 +295,8 @@ def _gen_legal(board: Board, buf: list[int]) -> int:
                 if pinned & (1 << frm) and not (LINE[king][frm] & (1 << to)):
                     continue
                 captured = sq[to] if cap else 15
-                if captured < 0:
-                    captured = 15
                 if promo:
-                    n = _add_promos(
-                        buf,
-                        n,
-                        frm,
-                        to,
-                        pawn_piece,
-                        captured,
-                        FLAG_PROMO,
-                        FLAG_PROMO_CAP,
-                    )
+                    n = _add_promos(buf, n, frm, to, pawn_piece, captured)
                 elif cap:
                     n = _add(
                         buf,
@@ -347,22 +307,14 @@ def _gen_legal(board: Board, buf: list[int]) -> int:
                     flag = FLAG_DOUBLE if abs(delta) == 16 else FLAG_NORMAL
                     n = _add(buf, n, encode_move(frm, to, 0, flag, pawn_piece, 15))
 
-        if us == WHITE:
-            emit_pawn_to(single, 8, False, False)
-            emit_pawn_to(double, 16, False, False)
-            emit_pawn_to(left, 7, True, False)
-            emit_pawn_to(right, 9, True, False)
-            emit_pawn_to(promo_push, 8, False, True)
-            emit_pawn_to(promo_left, 7, True, True)
-            emit_pawn_to(promo_right, 9, True, True)
-        else:
-            emit_pawn_to(single, -8, False, False)
-            emit_pawn_to(double, -16, False, False)
-            emit_pawn_to(left, -7, True, False)
-            emit_pawn_to(right, -9, True, False)
-            emit_pawn_to(promo_push, -8, False, True)
-            emit_pawn_to(promo_left, -7, True, True)
-            emit_pawn_to(promo_right, -9, True, True)
+        step = 1 if us == WHITE else -1
+        emit_pawn_to(single, step * 8, False, False)
+        emit_pawn_to(double, step * 16, False, False)
+        emit_pawn_to(left, step * 7, True, False)
+        emit_pawn_to(right, step * 9, True, False)
+        emit_pawn_to(promo_push, step * 8, False, True)
+        emit_pawn_to(promo_left, step * 7, True, True)
+        emit_pawn_to(promo_right, step * 9, True, True)
 
         ep = board.ep_square
         if ep >= 0:
@@ -386,45 +338,21 @@ def _gen_legal(board: Board, buf: list[int]) -> int:
                         encode_move(frm, ep, 0, FLAG_EP, pawn_piece, them * 6 + PAWN),
                     )
 
-        def emit_leaper(pieces: int, attacks: tuple[int, ...], ptype: int) -> None:
-            nonlocal n
-            piece = us * 6 + ptype
-            b = pieces
-            while b:
-                frm = (b & -b).bit_length() - 1
-                b &= b - 1
-                dests = attacks[frm] & target
-                if pinned & (1 << frm):
-                    dests &= LINE[king][frm]
-                while dests:
-                    to = (dests & -dests).bit_length() - 1
-                    dests &= dests - 1
-                    captured = sq[to]
-                    if captured < 0:
-                        n = _add(
-                            buf,
-                            n,
-                            encode_move(frm, to, 0, FLAG_NORMAL, piece, 15),
-                        )
-                    else:
-                        n = _add(
-                            buf,
-                            n,
-                            encode_move(frm, to, 0, FLAG_CAPTURE, piece, captured),
-                        )
-
-        emit_leaper(bb[us * 6 + KNIGHT], KNIGHT_ATK, KNIGHT)
-
-        def emit_slider(pieces: int, bishop: bool, ptype: int) -> None:
-            nonlocal n
-            piece = us * 6 + ptype
-            b = pieces
-            while b:
-                frm = (b & -b).bit_length() - 1
-                b &= b - 1
-                dests = (bishop_attacks(frm, occ) if bishop else rook_attacks(frm, occ)) & target
-                if ptype == QUEEN:
-                    dests = queen_attacks(frm, occ) & target
+        for kind in (KNIGHT, BISHOP, ROOK, QUEEN):
+            piece = us * 6 + kind
+            sources = bb[piece]
+            while sources:
+                frm = (sources & -sources).bit_length() - 1
+                sources &= sources - 1
+                if kind == KNIGHT:
+                    dests = KNIGHT_ATK[frm]
+                elif kind == BISHOP:
+                    dests = bishop_attacks(frm, occ)
+                elif kind == ROOK:
+                    dests = rook_attacks(frm, occ)
+                else:
+                    dests = queen_attacks(frm, occ)
+                dests &= target
                 if pinned & (1 << frm):
                     dests &= LINE[king][frm]
                 while dests:
@@ -434,60 +362,17 @@ def _gen_legal(board: Board, buf: list[int]) -> int:
                     if captured < 0:
                         n = _add(buf, n, encode_move(frm, to, 0, FLAG_NORMAL, piece, 15))
                     else:
-                        n = _add(
-                            buf,
-                            n,
-                            encode_move(frm, to, 0, FLAG_CAPTURE, piece, captured),
-                        )
+                        n = _add(buf, n, encode_move(frm, to, 0, FLAG_CAPTURE, piece, captured))
 
-        emit_slider(bb[us * 6 + BISHOP], True, BISHOP)
-        emit_slider(bb[us * 6 + ROOK], False, ROOK)
-        emit_slider(bb[us * 6 + QUEEN], False, QUEEN)
-
-        if ncheck == 0:
-            castle = board.castling
-            if us == WHITE:
-                if (
-                    (castle & WKC)
-                    and not (occ & 0x60)
-                    and not (
-                        square_attacked(board, 4, them, occ)
-                        or square_attacked(board, 5, them, occ)
-                        or square_attacked(board, 6, them, occ)
-                    )
+        if ncheck == 0 and board.castling:
+            # A castle must also cross and finish on safe squares.
+            for right, clear, via, to in _CASTLES[us]:
+                if not (board.castling & right) or occ & clear:
+                    continue
+                if not square_attacked(board, via, them, occ) and not square_attacked(
+                    board, to, them, occ
                 ):
-                    n = _add(buf, n, encode_move(4, 6, 0, FLAG_CASTLE, us * 6 + KING, 15))
-                if (
-                    (castle & WQC)
-                    and not (occ & 0x0E)
-                    and not (
-                        square_attacked(board, 4, them, occ)
-                        or square_attacked(board, 3, them, occ)
-                        or square_attacked(board, 2, them, occ)
-                    )
-                ):
-                    n = _add(buf, n, encode_move(4, 2, 0, FLAG_CASTLE, us * 6 + KING, 15))
-            else:
-                if (
-                    (castle & BKC)
-                    and not (occ & 0x6000000000000000)
-                    and not (
-                        square_attacked(board, 60, them, occ)
-                        or square_attacked(board, 61, them, occ)
-                        or square_attacked(board, 62, them, occ)
-                    )
-                ):
-                    n = _add(buf, n, encode_move(60, 62, 0, FLAG_CASTLE, us * 6 + KING, 15))
-                if (
-                    (castle & BQC)
-                    and not (occ & 0x0E00000000000000)
-                    and not (
-                        square_attacked(board, 60, them, occ)
-                        or square_attacked(board, 59, them, occ)
-                        or square_attacked(board, 58, them, occ)
-                    )
-                ):
-                    n = _add(buf, n, encode_move(60, 58, 0, FLAG_CASTLE, us * 6 + KING, 15))
+                    n = _add(buf, n, encode_move(king, to, 0, FLAG_CASTLE, us * 6 + KING, 15))
 
     occ_nk = occ ^ (1 << king)
     dests = KING_ATK[king] & ~occ_us
@@ -505,23 +390,17 @@ def _gen_legal(board: Board, buf: list[int]) -> int:
     return n
 
 
-def generate_legal(board: Board, out: object) -> int:
-    n = _gen_legal(board, _BUF)
-    for i in range(n):
-        out[i] = _BUF[i]  # type: ignore[index]
-    return n
-
-
 def legal_uci(board: Board) -> list[str]:
-    n = _gen_legal(board, _BUF)
-    return [move_to_uci(_BUF[i]) for i in range(n)]
+    buf = [0] * MAX_MOVES
+    n = generate_legal(board, buf)
+    return [move_to_uci(m) for m in buf[:n]]
 
 
 def perft(board: Board, depth: int, ply: int = 0) -> int:
     if depth <= 0:
         return 1
     buf = _STACK[ply]
-    n = _gen_legal(board, buf)
+    n = generate_legal(board, buf)
     if depth == 1:
         return n
     total = 0

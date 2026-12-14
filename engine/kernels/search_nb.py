@@ -1,19 +1,4 @@
-"""Compiled search kernels (nopython): quiescence, PVS alpha-beta, path
-and repetition bookkeeping, draw adjudication, move ordering, the
-transposition table interface and the monotonic hard-clock deadline.
-
-Every function is a bit-exact transliteration of the corresponding
-``engine.search.Searcher`` method (same pruning order, same tie-breaks,
-same bound logic, same TT store cadence) — the pure-Python search remains
-the scalar oracle the parity gates compare against.
-
-Numeric notes:
-  * All score/depth bookkeeping uses int64; move/score buffers are int32.
-  * ``np.empty`` scratch inside njit is native allocation (no Python
-    objects); per-ply buffers live in the arenas.
-  * The hard clock is ``clock_ns`` — a direct clock_gettime(CLOCK_MONOTONIC)
-    call via engine.kernels.nclock (monotonic wall time, no objmode).
-"""
+"""Principal variation and quiescence search using shared per-ply buffers."""
 
 from __future__ import annotations
 
@@ -26,7 +11,6 @@ from engine.kernels.layout import (
     AI,
     AU,
     I_ABSPLY,
-    I_AGE,
     I_BESTNODES,
     I_CLKREADS,
     I_DL_HARD,
@@ -57,6 +41,7 @@ from engine.kernels.layout import (
     MCAP,
     N_ST,
     PATH,
+    PV_CAP,
     X_BB,
     X_HISTIRR,
     X_HISTKEY,
@@ -81,7 +66,6 @@ from engine.kernels.layout import (
     X_ST,
     X_STATS,
     X_U64,
-    # parameter indices (compile-time constants — see layout.PARAM_ORDER)
     P_check_ext,
     P_check_ext_depth,
     P_check_ply_cap_mult,
@@ -176,12 +160,14 @@ from engine.kernels.tthist import (
     k_update_quiets,
 )
 from engine.kernels.ev import n_ev_pop, n_ev_push, n_ev_set_root, n_static_eval
+from engine.kernels.nclock import clock_ns
 from engine.search import (
     DRAW,
     INF,
     MATE,
     MATE_IN_MAX,
     PLY_CAP,
+    REASONS,
     SEARCH_PATH,
     S_BAD_CAPTURE,
     S_GOOD_CAPTURE,
@@ -193,13 +179,8 @@ from engine.tt import (
     BOUND_LOWER,
     BOUND_UPPER,
 )
-from engine.search import REASONS as _REASONS
 
-# compile-time reason indices (nopython cannot index dicts).  Real module
-# constants — NOT globals() injection — so linters see them and a REASONS
-# reorder fails the assert below at import instead of silently mis-indexing
-# (numba bakes globals into cached code; an invisible constant is a stale-
-# cache hazard).
+# Numba freezes these indices, so check their order against the Python search.
 (
     R_tt_cut,
     R_mate_dist,
@@ -230,24 +211,15 @@ from engine.search import REASONS as _REASONS
     R_corr_update,
     R_seventyfive,
     R_fivefold,
-) = range(len(_REASONS))
-for _i, _r in enumerate(_REASONS):
+) = range(len(REASONS))
+for _i, _r in enumerate(REASONS):
     assert globals()["R_" + _r] == _i, f"R_{_r} constant drifted"
 del _i, _r
 
 
-# ---------------------------------------------------------------------------
-# hard clock — direct clock_gettime(CLOCK_MONOTONIC) via engine.kernels.nclock.
-# The kernel stores a *budget* (ns duration) + the clock's own start stamp so
-# the clock epoch never has to match time.monotonic_ns (different on macOS).
-# ---------------------------------------------------------------------------
-
-from engine.kernels.nclock import clock_ns  # noqa: E402
-
-
 @njit(cache=True)
 def n_poll(ctx):
-    """Deadline.poll mirror — sticky stop, node limit, masked clock reads."""
+    """Stop at the node limit and check elapsed time on masked nodes."""
     L = ctx[AI]
     if L[X_ST + I_DL_STOP]:
         return True
@@ -265,11 +237,6 @@ def n_poll(ctx):
             L[X_ST + I_DL_STOP] = 1
             L[X_ST + I_OVERRUN] = t - L[X_ST + I_DL_START] - L[X_ST + I_DL_HARD]
     return L[X_ST + I_DL_STOP] != 0
-
-
-# ---------------------------------------------------------------------------
-# stats / path / repetition — mirror of _note, _push_path, _rep_scan
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -292,7 +259,7 @@ def n_push_path(ctx, ply, null_move, irr):
 
 @njit(cache=True)
 def n_rep_scan(ctx, ply):
-    """(in-path hit, game-history hits) — mirror of _rep_scan."""
+    """Count repetitions without crossing a null move or irreversible move."""
     U = ctx[AU]
     L = ctx[AI]
     N = ctx[A32]
@@ -320,7 +287,7 @@ def n_rep_scan(ctx, ply):
 
 @njit(cache=True)
 def n_draw_score(ctx, ply, checked):
-    """(has_result, value) — mirror of _draw_score. value 0 = DRAW."""
+    """Checkmate takes precedence over a draw."""
     L = ctx[AI]
     N = ctx[A32]
     path_hit, game_hits = n_rep_scan(ctx, ply)
@@ -346,14 +313,8 @@ def n_draw_score(ctx, ply, checked):
     return True, np.int64(DRAW)
 
 
-# ---------------------------------------------------------------------------
-# value context + corrected eval
-# ---------------------------------------------------------------------------
-
-
 @njit(cache=True)
 def n_vctx(ctx, ply):
-    """(half, horizon, model, util, rep, unknown) — mirror of _vctx_at."""
     L = ctx[AI]
     N = ctx[A32]
     return (
@@ -375,11 +336,6 @@ def n_corrected(ctx, raw):
     if v < -clamp:
         return np.int64(-clamp)
     return v
-
-
-# ---------------------------------------------------------------------------
-# ordering — mirror of _score_moves / _pick / _gen_noisy / _move16_at
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -462,7 +418,7 @@ def n_pick(ctx, i, n, ply):
 
 @njit(cache=True)
 def n_gen_noisy(ctx, ply):
-    """Legal captures + promotions — mirror of _gen_noisy (scores as tmp)."""
+    """Filter legal captures and promotions using the score buffer as scratch."""
     N = ctx[A32]
     buf = N[X_MOVES + ply * MCAP : X_MOVES + ply * MCAP + MCAP]
     tmp = N[X_SCORES + ply * MCAP : X_SCORES + ply * MCAP + MCAP]
@@ -478,7 +434,7 @@ def n_gen_noisy(ctx, ply):
 
 @njit(cache=True)
 def n_move16_at(ctx, ply, move16):
-    """Resolve a stored move15 to a full legal move (mirror _move16_at)."""
+    """Resolve a stored 15-bit move to a full legal move."""
     N = ctx[A32]
     buf = N[X_SCORES + ply * MCAP : X_SCORES + ply * MCAP + MCAP]
     n = k_gen_legal(ctx, buf)
@@ -486,11 +442,6 @@ def n_move16_at(ctx, ply, move16):
         if (np.int64(buf[i]) & 0x7FFF) == move16:
             return np.int64(buf[i])
     return np.int64(0)
-
-
-# ---------------------------------------------------------------------------
-# transactional make/unmake with eval push + path bookkeeping
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -524,32 +475,8 @@ def n_unmake_null(ctx, ply):
         n_ev_pop(ctx)
 
 
-# ---------------------------------------------------------------------------
-# single-dispatcher search — quiescence (depth <= 0) + PVS alpha-beta.
-#
-# The two are merged into ONE njit function deliberately: every edge in the
-# call graph becomes self-recursion, which avoids a flaky aarch64/numba
-# cross-dispatcher crash observed with separate n_qs/n_ab dispatchers
-# (call_cfunc null-deref, numba#9857/#8738 family).
-# ---------------------------------------------------------------------------
-
-
-@njit(cache=True)
-def U_key(ctx):
-    return ctx[AU][X_U64 + J_KEY]
-
-
-# ``n_search`` must compile to EXACTLY ONE specialization.  Its recursive
-# call sites pass literal ``0``/``1``/``1 - cut_node`` for ``is_pv`` /
-# ``cut_node``, which numba types as ``Literal[int]`` — that spawned six
-# specializations whose recursion edges cross module boundaries.  A cached
-# specialization stores such an edge as a ``.numba.unresolved$`` symbol that
-# is NOT rebindable on cache load (numba issues #6061/#6713/#9129): the
-# loaded machine code calls a NULL pointer and the process SIGSEGVs at the
-# first ``n_search`` call (reproduced 3/3 on macOS arm64 and on EPYC x86_64,
-# eval_kind 0 and 1).  Pinning the signature collapses every call site onto
-# one specialization, so the recursive call is intra-module — the shape the
-# numba cache round-trips correctly.
+# Keep both search phases in one specialization. Cross-specialization
+# recursion can leave unresolved calls when Numba reloads the cache.
 CTX_T = types.Tuple(
     (
         types.Array(types.uint64, 1, "C"),  # AU
@@ -571,14 +498,11 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
     N = ctx[A32]
     B = ctx[A8]
     U = ctx[AU]
-    # Every recursive call site below must pass ONLY int64-typed values —
-    # a literal `0`/`1` in the call-site signature makes numba compile a
-    # second specialization, and a cached specialization's cross-module
-    # recursion edge never resolves on load (see the pinned-signature note).
+    # Literal integer arguments can trigger another specialization.
     Z = np.int64(0)
     ONE = np.int64(1)
     if depth <= 0:
-        # ==== quiescence body — mirror of Searcher._qs ====
+        # Quiescence
         L[X_ST + I_NODES] += 1
         L[X_ST + I_QNODES] += 1
         if ply > L[X_ST + I_SELDEPTH]:
@@ -722,11 +646,7 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
         )
         return best
 
-    # ==== main alpha-beta body — mirror of Searcher._ab ====
-    U = ctx[AU]
-    L = ctx[AI]
-    N = ctx[A32]
-    B = ctx[A8]
+    # Principal variation search
     L[X_ST + I_NODES] += 1
     if ply > L[X_ST + I_SELDEPTH]:
         L[X_ST + I_SELDEPTH] = ply
@@ -835,7 +755,7 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
             and ply >= L[X_ST + I_NULLMIN]
             and (
                 not N[X_PARAMS + P_nmp_tt_guard]
-                or not hit
+                or not tt_cutoff
                 or tt_bound != BOUND_UPPER
                 or tt_score >= beta
             )
@@ -848,6 +768,8 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
                     np.int64(N[X_PARAMS + P_nmp_eval_max]),
                 )
             )
+            # A verification search at the same ply must still lose depth.
+            r = max(ONE, r)
             N[X_SS_NULL + ply + 4] = np.int32(1)
             N[X_SS_MOVE + ply + 4] = np.int32(0)
             N[X_SS_PIECE + ply + 4] = np.int32(-1)  # -1 = no prev move (WP==0)
@@ -883,7 +805,7 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
             depth >= N[X_PARAMS + P_pc_depth]
             and beta > -MATE_IN_MAX
             and not (
-                hit
+                tt_cutoff
                 and tt_bound == BOUND_LOWER
                 and tt_depth >= depth - N[X_PARAMS + P_pc_tt_slack]
                 and tt_score < beta + N[X_PARAMS + P_pc_margin]
@@ -904,7 +826,7 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
                 N[X_SS_PIECE + ply + 4] = np.int32(B[X_MB + (m2 & 63)])
                 n_make(ctx, ply, m2)
                 v = -n_search(ctx, Z, -pc_beta, -pc_beta + 1, ply + 1, Z, Z)
-                if v >= pc_beta and depth - N[X_PARAMS + P_pc_depth] > 0:
+                if not L[X_ST + I_DL_STOP] and v >= pc_beta and depth > N[X_PARAMS + P_pc_depth]:
                     v = -n_search(
                         ctx,
                         depth - N[X_PARAMS + P_pc_depth],
@@ -948,7 +870,7 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
         not root
         and excluded == 0
         and depth >= N[X_PARAMS + P_sing_depth]
-        and hit
+        and tt_cutoff
         and tt_move16 != 0
         and tt_bound != BOUND_UPPER
         and tt_depth >= depth - N[X_PARAMS + P_sing_tt_slack]
@@ -1021,9 +943,7 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
         lmr_depth = depth - 1 - lmr_r
         if not root and best > -MATE_IN_MAX and not checked:
             if is_quiet:
-                # A checking move is never prunable-quiet material (mirror
-                # of _ab): checks are where forced mates hide.  -1 = the
-                # check test has not run yet.
+                # Test for check only when a pruning rule would discard the move.
                 checking = np.int64(-1)
                 if quiet_count >= lmp_limit:
                     checking = np.int64(1) if k_gives_check_fast(ctx, m) else np.int64(0)
@@ -1130,7 +1050,7 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
                 return np.int64(0)
             score = -n_search(ctx, new_depth, -alpha - 1, -alpha, ply + 1, Z, ONE - cut_node)
         if is_pv and (moves_seen == 1 or (alpha < score < beta)):
-            if do_full or score > alpha:
+            if moves_seen > 1:
                 n_note(ctx, R_pvs_research, ply, m)
             if L[X_ST + I_DL_STOP]:
                 n_unmake(ctx, ply, m)
@@ -1143,7 +1063,6 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
             quiets[quiet_count] = np.int32(m)
             quiet_count += 1
         if root:
-            # root per-move score table keyed by move identity
             N[X_ROOTSC + i] = np.int32(score)
         if score > best:
             best = score
@@ -1215,14 +1134,9 @@ def n_search(ctx, depth, alpha, beta, ply, is_pv, cut_node):
     return best
 
 
-# ---------------------------------------------------------------------------
-# per-search reset — mirror of Searcher._begin (+tt.new_search, eval set_root)
-# ---------------------------------------------------------------------------
-
-
 @njit(cache=True)
 def k_begin(ctx, hard_budget_ns, node_limit, check_mask):
-    """hard_budget_ns is a *duration* (ns), not an absolute deadline."""
+    """Start the remaining time budget on the kernel's monotonic clock."""
     L = ctx[AI]
     U = ctx[AU]
     N = ctx[A32]
@@ -1237,7 +1151,6 @@ def k_begin(ctx, hard_budget_ns, node_limit, check_mask):
     st[I_ROOTSCORE] = -INF
     st[I_BESTNODES] = 0
     st[I_PHASE] = 0
-    st[I_AGE] = (st[I_AGE] + 1) & 63
     for i in range(PATH * 2):
         N[X_KILLERS + i] = np.int32(0)
     st[I_DL_HARD] = hard_budget_ns
@@ -1261,36 +1174,29 @@ def k_begin(ctx, hard_budget_ns, node_limit, check_mask):
 
 @njit(cache=True)
 def n_extract_pv(ctx, depth):
-    """TT-walk PV extraction into X_PVBUF — mirror of _extract_pv.
-
-    Only called by the driver after a completed iteration.  Makes/unmakes
-    restore the board exactly; returns the PV length."""
+    """Follow legal table moves after a completed iteration, then unwind."""
     U = ctx[AU]
     N = ctx[A32]
-    n_pv = 0
-    made = 0
-    buf = N[X_SCORES + (SEARCH_PATH - 1) * MCAP : X_SCORES + (SEARCH_PATH - 1) * MCAP + MCAP]
-    limit = depth + 4
-    if limit > SEARCH_PATH // 2:
-        limit = SEARCH_PATH // 2
-    for p in range(limit):
+    # An older, deeper table entry may still hold a different root move.
+    best = ctx[AI][X_ST + I_ROOTBEST]
+    if not best:
+        return 0
+    N[X_PVBUF] = np.int32(best)
+    k_make(ctx, best)
+    n_pv = 1
+    limit = min(depth + 4, PV_CAP)
+    for p in range(1, limit):
         hit, m16, _s, _e, _d, _b, _co, _eo, _sl = k_tt_probe(
             ctx, U[X_U64 + J_KEY], p, 0, 0, 0, 0, 0, 0
         )
         if not hit or m16 == 0:
             break
-        n = k_gen_legal(ctx, buf)
-        found = np.int64(0)
-        for i in range(n):
-            if (np.int64(buf[i]) & 0x7FFF) == m16:
-                found = np.int64(buf[i])
-                break
+        found = n_move16_at(ctx, p, m16)
         if not found:
             break
         N[X_PVBUF + n_pv] = np.int32(found)
         n_pv += 1
         k_make(ctx, found)
-        made += 1
-    for _ in range(made):
+    for _ in range(n_pv):
         k_unmake(ctx)
     return n_pv

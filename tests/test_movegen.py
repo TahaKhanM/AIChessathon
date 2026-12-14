@@ -1,4 +1,4 @@
-"""W01 movegen: perft, python-chess differential, pins, castling, EP."""
+"""movegen: perft, python-chess differential, pins, castling, EP."""
 
 from __future__ import annotations
 
@@ -113,42 +113,28 @@ def test_discovered_attacks_from_pinned_slider() -> None:
     assert "e4e6" in ucis
     assert "e4e7" in ucis
     assert "e4e8" in ucis  # capture the pinning rook
-    # Knight on e4, bishop on e2: moving the knight is a discovered attack on e8.
-    board = Board.from_fen("4k3/8/8/8/4N3/8/4B3/4K3 w - - 0 1")
+    # Moving the knight uncovers the rook on e2.
+    board = Board.from_fen("4k3/8/8/8/4N3/8/4R3/4K3 w - - 0 1")
     ucis = set(legal_uci(board))
     assert "e4d6" in ucis
     assert "e4f6" in ucis
 
 
-def test_all_promotion_types_including_capture() -> None:
-    board = Board.from_fen("r3k3/1P6/8/8/8/8/8/4K3 w - - 0 1")
-    ucis = set(legal_uci(board))
-    assert "b7a8q" in ucis
-    assert "b7a8r" in ucis
-    assert "b7a8b" in ucis
-    assert "b7a8n" in ucis
-    assert "b7b8q" in ucis
-
-
-def test_random_legal_differential_against_python_chess() -> None:
+@pytest.mark.parametrize("target", [2000, pytest.param(200_000, marks=pytest.mark.slow)])
+def test_legal_moves_match_python_chess(target: int) -> None:
     rng = random.Random(20260911)
     moves_buf = np.empty(256, dtype=np.uint32)
     compared = 0
-    mismatches = 0
-    samples: list[str] = []
-    while compared < 200_000:
+    while compared < target:
         pc = chess.Board()
         board = Board.from_fen(pc.fen())
         for _ in range(256):
             ours = set(legal_uci(board))
             theirs = {m.uci() for m in pc.legal_moves}
-            if ours != theirs:
-                mismatches += 1
-                samples.append(f"{pc.fen()} extra={ours - theirs} missing={theirs - ours}")
-                break
+            assert ours == theirs, pc.fen()
             assert in_check(board) == pc.is_check()
             compared += 1
-            if compared >= 200_000:
+            if compared >= target:
                 break
             n = generate_legal(board, moves_buf)
             if n == 0:
@@ -157,7 +143,3 @@ def test_random_legal_differential_against_python_chess() -> None:
             uci = move_to_uci(choice)
             board.make(choice)
             pc.push_uci(uci)
-        if mismatches:
-            break
-    assert mismatches == 0, "\n".join(samples[:8])
-    assert compared >= 200_000

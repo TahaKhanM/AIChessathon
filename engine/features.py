@@ -1,42 +1,14 @@
-"""Canonical PSQ/threat/pawn-pair encoders and deltas.
+"""Reference feature indices and integer evaluation for F512.
 
-F512-EF-K12 reference: 9,216 PSQ rows, 59,808 FullThreats rows, 1,488
-compact pawn-pair rows, non-uniform K12 king buckets, two perspectives.
-Demand-driven materialization; delta replay / refresh-cache / full refresh
-chosen by measured cost. See docs/architecture.md section 4.
-
-This module is the ONE canonical feature schema shared by data extraction,
-training, the scalar integer reference and the Numba export (spec 10.1).
-All index maps are generated here from the pinned definitions:
-
-- PSQ rows: 12 non-uniform king buckets x 2 relative colours x 6 piece
-  types x 64 oriented squares. Bucket map adopted from the inspected
-  PlentyChess@04e07a98 KING_BUCKET_LAYOUT; index layout follows its
-  ``768*bucket + 384*relativeColour + 64*pieceType + square`` order.
-- Threat rows: Stockfish@59aae690 ``src/nnue/features/full_threats.{h,cpp}``
-  exactly -- selected occupied-target relations including same-side
-  protection, its target exclusions, semi-exclusion of mutual same-type
-  relations, and orientation. Pawns only target N/R; kings are never
-  attackers or targets; mutual N-N/B-B/R-R/Q-Q and enemy same-type
-  relations are emitted once (oriented ``from > to`` only).
-- Pawn pairs: 96 relative-colour pawn identities on ranks 2-7, unordered
-  pairs on distinct physical squares with file distance <= 1 (the live
-  inputs of upstream PP_3Wide), densely remapped to 1,488 rows ordered by
-  ``b*(b-1)//2 + a``. Not claimed identical to every upstream PP encoding.
-
-Perspective normalisation, identical for all three sets: squares are
-rank-flipped for the black perspective (``sq ^ 56``), then file-mirrored
-when the perspective's own king sits on files e-h (``sq ^ 7``). Piece
-colours are XORed by the perspective, so relative colour 0 is always "own".
-
-The int16 accumulator contract (spec 4.4) is enforced here: coefficient
-bounds are checked on *folded* tables, updates remove before adding with
-widened int32 intermediates, and every intermediate state is asserted
-against the proven 30,048 envelope / int16 storage bound.
+All three tables use the perspective king's orientation. Piece-square rows
+use the PlentyChess@04e07a98 bucket layout. Threat rows follow Stockfish
+FullThreats@59aae690, including friendly protection and the single direction
+for mutual attacks. Pawn pairs include pawns on the same or adjacent files.
 """
 
 from __future__ import annotations
 
+from itertools import combinations
 from typing import NamedTuple
 
 import numpy as np
@@ -57,10 +29,7 @@ from engine.board import (
 )
 from engine.movegen import BISHOP_NEG, BISHOP_POS, ROOK_NEG, ROOK_POS, bishop_attacks, rook_attacks
 
-# ---------------------------------------------------------------------------
-# Canonical contract constants (spec/RX_FINAL_PLAN/architecture.json is
-# authoritative; tests assert these literals against the JSON).
-# ---------------------------------------------------------------------------
+# Runtime constants mirror training/architecture.json.
 
 PERSPECTIVES = 2
 CHANNELS = 512
@@ -90,14 +59,14 @@ THREAT_MAX_ACTIVE = 256  # conservative bound; <= 8 occupied targets per attacke
 PP_MAX_ACTIVE = 120  # C(16, 2) pairs of at most 16 pawns
 
 ACCUMULATOR_ABS_BOUND = (
-    32 * PSQ_COEF_ABS_LIMIT
+    PSQ_MAX_ACTIVE * PSQ_COEF_ABS_LIMIT
     + THREAT_MAX_ACTIVE * THREAT_COEF_ABS_LIMIT
     + PP_MAX_ACTIVE * PP_COEF_ABS_LIMIT
     + BIAS_ABS_LIMIT
 )
 INT16_MAX = 32767
 
-# Paired transform / head numeric contract (spec 4.2, numeric_contract).
+# Paired transform / head numeric contract.
 FT_OPERAND_CLIP = (0, 255)
 PAIRED_PRODUCT_SHIFT = 9
 PAIRED_PRODUCT_MAX = 127
@@ -105,12 +74,7 @@ HIDDEN_CLIP = (0, 127)
 HIDDEN_AFFINE_SHIFT = 6
 SQUARE_ACTIVATION_SHIFT = 7
 
-# Deployed leaf transform (numeric_contract.leaf_transform /
-# leaf_transform_export_defaults): cp = clip(raw * LEAF_SCALE_NUM >>
-# LEAF_SCALE_SHIFT, -LEAF_NEURAL_BOUND, +LEAF_NEURAL_BOUND) in int64.
-# LEAF_NEURAL_BOUND = MATE_IN_MAX - 1 = 27951, strictly inside the mate
-# band [27952, 30000).  These are the canonical export defaults; a trained
-# export may override them only via RXF1 _meta, versioned with the weights.
+# RXF1 may override the transform. Keep every score below the first mate score.
 LEAF_SCALE_NUM = 275
 LEAF_SCALE_SHIFT = 8
 LEAF_NEURAL_BOUND = 27951
@@ -120,10 +84,7 @@ HEAD_L2 = 32
 HEAD_OUT = 4
 HEAD_INPUTS = 512
 
-# K12 non-uniform king buckets, indexed by rank from the perspective's home
-# rank then file. Rows are file-symmetric, so the horizontal mirror does not
-# change the bucket. Equals architecture.json
-# features.psq.king_bucket_map_by_rank_from_perspective_home_rank.
+# Ranks start at the perspective's home rank. The mirror preserves the bucket.
 KING_BUCKET_MAP = (
     (0, 1, 2, 3, 3, 2, 1, 0),
     (4, 5, 6, 7, 7, 6, 5, 4),
@@ -135,27 +96,18 @@ KING_BUCKET_MAP = (
     (11, 11, 11, 11, 11, 11, 11, 11),
 )
 
-# Flat 64-entry layout indexed by ``ksq ^ (56 * perspective)``, matching the
-# inspected PlentyChess getKingBucket.
-KING_BUCKET_LAYOUT = tuple(KING_BUCKET_MAP[r][f] for r in range(8) for f in range(8))
+KING_BUCKET_LAYOUT = tuple(bucket for rank in KING_BUCKET_MAP for bucket in rank)
 
 
 class FeatureContractError(ValueError):
     """Raised when the canonical integer/index contract is violated."""
 
 
-# ---------------------------------------------------------------------------
 # Perspective normalisation and piece-square features
-# ---------------------------------------------------------------------------
 
 
 def orientation(persp: int, ksq: int) -> int:
-    """Square XOR mask for `persp` whose own king sits on `ksq`.
-
-    Rank flip for black (56) plus a file mirror (7) when the king is on
-    files e-h, i.e. OrientTBL[ksq] ^ (56 * perspective) from the pinned
-    FullThreats / PlentyChess sources.
-    """
+    """Flip ranks for black and mirror files when the king is on e through h."""
     return (56 * persp) ^ (7 if ksq & 4 else 0)
 
 
@@ -176,18 +128,12 @@ def psq_index(persp: int, ksq: int, piece: int, sq: int) -> int:
     return king_bucket(persp, ksq) * 768 + rel * 384 + (piece % 6) * 64 + osq
 
 
-# ---------------------------------------------------------------------------
 # FullThreats: pinned Stockfish@59aae690 definition
-# ---------------------------------------------------------------------------
 
 
 # Stockfish piece codes: W_PAWN=1..W_KING=6, B_PAWN=9..B_KING=14.
 def _to_sf(piece: int) -> int:
     return (piece % 6) + 1 + (piece // 6) * 8
-
-
-def _from_sf(sf: int) -> int:
-    return (sf & 7) - 1 + (sf >> 3) * 6
 
 
 _SF_PIECES = (1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14)  # AllPieces order
@@ -238,7 +184,7 @@ def _build_threat_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         for frm in range(64):
             offsets[p][frm] = cpo
             if (p & 7) != 1 or 8 <= frm <= 55:
-                cpo += bin(_pseudo_attacks(p, frm)).count("1")
+                cpo += _pseudo_attacks(p, frm).bit_count()
         cum_piece[p] = cpo
         cum[p] = cumulative
         cumulative += _NUM_VALID_TARGETS[p] * cpo
@@ -259,7 +205,7 @@ def _build_threat_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         for frm in range(64):
             attacks = _pseudo_attacks(p, frm)
             for to in range(64):
-                lut2[p][frm][to] = bin(((1 << to) - 1) & attacks).count("1")
+                lut2[p][frm][to] = (((1 << to) - 1) & attacks).bit_count()
 
     return lut1, offsets, lut2
 
@@ -278,12 +224,12 @@ def threat_index(persp: int, ksq: int, attacker: int, frm: int, to: int, attacke
     """
     o = orientation(persp, ksq)
     fo = frm ^ o
-    too = to ^ o
+    target = to ^ o
     swap = 8 * persp
     a = _to_sf(attacker) ^ swap
     d = _to_sf(attacked) ^ swap
-    base = _THREAT_LUT1[a, d, 1 if fo < too else 0]
-    return int(base + _THREAT_OFFSETS[a, fo] + _THREAT_LUT2[a, fo, too])
+    base = _THREAT_LUT1[a, d, 1 if fo < target else 0]
+    return int(base + _THREAT_OFFSETS[a, fo] + _THREAT_LUT2[a, fo, target])
 
 
 def _pop_lsb_iter(bb: int):
@@ -347,9 +293,7 @@ def active_threat_indices(board: Board, persp: int) -> np.ndarray:
     return np.asarray(out, dtype=np.int32)
 
 
-# ---------------------------------------------------------------------------
 # Compact pawn pairs: 96 identities, 1,488 dense rows
-# ---------------------------------------------------------------------------
 
 PP_ALL_PAIRS = 96 * 95 // 2  # 4560 triangular slots before the dense remap
 
@@ -399,19 +343,14 @@ def active_pawn_pair_indices(board: Board, persp: int) -> np.ndarray:
     sq = board._sq
     pawns = [(pc, s) for s in range(64) if (pc := sq[s]) >= 0 and pc % 6 == PAWN]
     out: list[int] = []
-    for i in range(len(pawns)):
-        pc_i, sq_i = pawns[i]
-        for j in range(i + 1, len(pawns)):
-            pc_j, sq_j = pawns[j]
-            idx = pawn_pair_index(persp, ksq, pc_i, sq_i, pc_j, sq_j)
-            if idx >= 0:
-                out.append(idx)
+    for (pc_i, sq_i), (pc_j, sq_j) in combinations(pawns, 2):
+        idx = pawn_pair_index(persp, ksq, pc_i, sq_i, pc_j, sq_j)
+        if idx >= 0:
+            out.append(idx)
     return np.asarray(out, dtype=np.int32)
 
 
-# ---------------------------------------------------------------------------
 # Combined active features / accumulator
-# ---------------------------------------------------------------------------
 
 
 def active_psq_indices(board: Board, persp: int) -> np.ndarray:
@@ -461,13 +400,12 @@ def feature_delta(
     )
 
 
-# ---------------------------------------------------------------------------
 # Integer contract
-# ---------------------------------------------------------------------------
 
 
 def check_abs_bound(values: np.ndarray, limit: int, what: str) -> None:
-    peak = int(np.abs(values.astype(np.int64)).max()) if values.size else 0
+    # Convert the extrema before negating to handle the most negative signed value.
+    peak = max(-int(values.min()), int(values.max())) if values.size else 0
     if peak > limit:
         raise FeatureContractError(f"{what} exceeds declared bound: |{peak}| > {limit}")
 
@@ -481,11 +419,7 @@ def check_int16_safe(values: np.ndarray, what: str = "intermediate accumulator")
 
 
 def fold_factorized(terms: list[np.ndarray], abs_limit: int, dtype) -> np.ndarray:
-    """Sum factorized weight terms and enforce the bound AFTER folding.
-
-    Coefficient limits apply to the folded result, never to unfactorized
-    factors (spec 4.4: 'Apply bounds after factorized weights are folded').
-    """
+    """Apply coefficient limits to the sum of all factors."""
     if not terms:
         raise FeatureContractError("no factor terms to fold")
     acc = terms[0].astype(np.int64)
@@ -521,14 +455,7 @@ PP_MAX_DIRTY = PP_MAX_ACTIVE
 
 
 class Accumulator:
-    """int16 [2, 512] early-fused accumulator with the contract update path.
-
-    ``apply`` removes obsolete rows before adding new ones and keeps all
-    intermediates in widened int32, asserting the proven 30,048 envelope at
-    every state boundary and the int16 storage bound on every step. Any
-    violation raises FeatureContractError so callers can fall back to a
-    full refresh rather than silently wrapping an int16 lane.
-    """
+    """Keep one int16 accumulator per side. Check changes in int32 before committing."""
 
     __slots__ = ("state",)
 
@@ -545,7 +472,7 @@ class Accumulator:
 
     @staticmethod
     def _compute(tables: FeatureTables, feats: FeatureTriple) -> np.ndarray:
-        tmp = tables.bias.astype(np.int32).copy()
+        tmp = tables.bias.astype(np.int32)
         if feats.psq.size:
             tmp += tables.psq[feats.psq].sum(axis=0, dtype=np.int32)
         if feats.thr.size:
@@ -582,6 +509,7 @@ class Accumulator:
         ):
             for r in rows:
                 tmp -= table[r]
+                check_int16_safe(tmp)
             check_accumulator_bound(tmp, "post-remove accumulator")
         for rows, table in (
             (added.psq, tables.psq),
@@ -595,9 +523,7 @@ class Accumulator:
         self.state[persp] = tmp
 
 
-# ---------------------------------------------------------------------------
 # Scalar integer head (reference arithmetic; the Numba kernels mirror this)
-# ---------------------------------------------------------------------------
 
 
 def material_stack(piece_count: int) -> int:
@@ -616,11 +542,7 @@ def paired_activations(acc_state: np.ndarray, stm: int) -> np.ndarray:
 
 
 def _hidden_activation(affine: np.ndarray) -> np.ndarray:
-    """clip(x,0,127) concat clip((x*x)>>7,0,127) where x = affine>>6 is the
-    UNCLIPPED shifted affine — the square is sign-blind (negative x yields
-    a positive square channel).  This is the pinned SqrClippedReLU /
-    pair-activation semantic; see architecture.json
-    numeric_contract.hidden_activation_square_operand."""
+    """Square the shifted value before clipping so negatives contribute too."""
     x = (affine >> HIDDEN_AFFINE_SHIFT).astype(np.int64)
     lin = np.clip(x, *HIDDEN_CLIP)
     sq = np.clip((x * x) >> SQUARE_ACTIVATION_SHIFT, *HIDDEN_CLIP)
@@ -639,15 +561,10 @@ def head_forward(
     piece_count: int,
     psq_rows: tuple[np.ndarray, np.ndarray],
 ) -> dict:
-    """Exact integer forward pass: scalar + W/D/L logits + PSQT skip.
+    """Evaluate all four outputs. The side to move comes first in psq_rows.
 
-    Layout: paired products -> affine 512->16 -> act(32) -> affine 32->32 ->
-    act(64) -> concat 96 -> affine 96->4. The PSQT skip is a piece-square
-    linear path over the same 9,216 rows: bias + trunc((stm - ntm)/2) for
-    the selected material stack. The leaf applies the deployed rescale
-    ``cp = clip(raw * scale_num >> scale_shift, ±neural_bound)`` in int64;
-    absent meta keys default to the export-fixed constants
-    (LEAF_SCALE_NUM/LEAF_SCALE_SHIFT/LEAF_NEURAL_BOUND).
+    The selected stack adds its bias and half the PSQT difference to the
+    scalar before rescaling. Only this division truncates toward zero.
     """
     v = paired_activations(acc_state, stm)
     s = material_stack(piece_count)
@@ -682,26 +599,20 @@ def evaluate_position(model: dict, board: Board) -> int:
     """Scalar integer reference evaluation of `board` (side to move)."""
     tables = FeatureTables(model["bias"], model["psq"], model["thr"], model["pp"])
     acc = Accumulator.refresh(tables, board)
-    feats_w = active_psq_indices(board, WHITE)
-    feats_b = active_psq_indices(board, BLACK)
     stm = board.side
+    rows = active_psq_indices(board, stm), active_psq_indices(board, stm ^ 1)
     res = head_forward(
         model,
         acc.state,
         stm,
-        bin(board._occ_all).count("1"),
-        (feats_w, feats_b) if stm == WHITE else (feats_b, feats_w),
+        board._occ_all.bit_count(),
+        rows,
     )
     return int(res["scalar"])
 
 
-# ---------------------------------------------------------------------------
-# Schema manifest: the single source of truth other components pin to.
-# ---------------------------------------------------------------------------
-
-
 def schema_manifest() -> dict:
-    """Canonical feature-schema description for data/training/export pinning."""
+    """Describe the runtime tables. The training schema lives in training/feature_spec.py."""
     import hashlib
 
     return {

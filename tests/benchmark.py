@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.metadata
-import math
 import json
 import platform
 import statistics
@@ -13,7 +12,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from engine.board import move_to_uci
+import chess
 from engine.search import Searcher, simple_eval
 from engine.state import GameState
 from engine.tt import TranspositionTable
@@ -43,7 +42,7 @@ def source_digest() -> str:
     root = Path(__file__).resolve().parents[1]
     digest = hashlib.sha256()
     paths = sorted((root / "engine").rglob("*.py"))
-    paths += [root / "engine/clock_b/horizon_table.json", Path(__file__).resolve()]
+    paths.append(Path(__file__).resolve())
     for path in paths:
         data = path.read_bytes()
         digest.update(path.relative_to(root).as_posix().encode() + b"\0")
@@ -54,21 +53,34 @@ def source_digest() -> str:
 
 def measure(depth: int, repeats: int) -> dict:
     """Use a fresh searcher for each sample, excluding initialization time."""
+    if not 1 <= depth <= 8 or not 1 <= repeats <= 100:
+        raise ValueError("depth must be 1–8 and repeats must be 1–100")
     Searcher(tt=TranspositionTable(8), eval_fn=simple_eval).search(
         GameState.from_fen(POSITIONS["opening"]), max_depth=1
     )
     samples = []
+    by_position = {}
     for name, fen in POSITIONS.items():
+        legal = {m.uci() for m in chess.Board(fen).legal_moves}
+        times = []
+        reference = None
         for repeat in range(repeats):
             searcher = Searcher(tt=TranspositionTable(8), eval_fn=simple_eval)
             result = searcher.search(GameState.from_fen(fen), max_depth=depth)
+            if result.aborted or result.depth != depth or result.uci not in legal:
+                raise RuntimeError(f"{name}: incomplete or illegal reference result")
+            signature = (result.uci, result.score, result.nodes, result.qnodes)
+            if reference is not None and reference != signature:
+                raise RuntimeError(f"{name}: repeated searches disagree")
+            reference = signature
+            times.append(result.elapsed_ms)
             samples.append(
                 {
                     "position": name,
                     "fen": fen,
                     "repeat": repeat,
                     "depth": result.depth,
-                    "move": move_to_uci(result.move),
+                    "move": result.uci,
                     "score": result.score,
                     "nodes": result.nodes,
                     "qnodes": result.qnodes,
@@ -76,11 +88,16 @@ def measure(depth: int, repeats: int) -> dict:
                     "aborted": result.aborted,
                 }
             )
-    times = sorted(sample["elapsed_ms"] for sample in samples)
-    # Nearest-rank percentile; no interpolation suggesting unsupported precision.
+        by_position[name] = {
+            "median_ms": statistics.median(times),
+            "min_ms": min(times),
+            "max_ms": max(times),
+            "nodes": result.nodes,
+            "qnodes": result.qnodes,
+        }
     status = git_value("status", "--porcelain")
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "revision": git_value("rev-parse", "HEAD"),
         "source_sha256": source_digest(),
@@ -101,8 +118,7 @@ def measure(depth: int, repeats: int) -> dict:
         },
         "summary": {
             "samples": len(samples),
-            "median_ms": statistics.median(times),
-            "p95_ms": times[math.ceil(0.95 * len(times)) - 1],
+            "by_position": by_position,
         },
         "samples": samples,
     }

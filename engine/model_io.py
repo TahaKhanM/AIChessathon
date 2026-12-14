@@ -1,23 +1,4 @@
-"""Versioned, hash-checked model export loading.
-
-Validate header and hashes at import, decode packed 9/7/6-bit fields once
-into runtime int16/int8 arrays, warm every reachable specialization. See
-docs/architecture.md sections 3.4 and 4.3.
-
-The codec is the signed fixed-width contract of
-``spec/RX_FINAL_PLAN/signed_packing_reference.py``: little-endian within
-the byte stream (first field's least-significant bit is byte 0 bit 0),
-two's-complement signed fields, zero terminal padding. ``pack_signed`` /
-``unpack_signed`` are the vectorized production path; ``pack_signed_slow`` /
-``unpack_signed_slow`` are the scalar fallback sharing the oracle's exact
-semantics. tests/test_packing.py round-trips all three bit-for-bit against
-the oracle.
-
-All packed decoding is chunked: ``unpack_signed`` and ``read_model`` never
-materialise more than ``DECODE_CHUNK_FIELDS`` fields of intermediates at
-once, so a 30M-field section cannot produce the ~3.9 GB transient that
-exceeds the platform's 2 GB RSS cap (measured on EPYC-Milan; see
-``docs/architecture.md``). Decoding bounds are explicit below.
+"""Read and write hash-checked RXF1 integer models.
 
 File layout (all integers little-endian)::
 
@@ -25,13 +6,11 @@ File layout (all integers little-endian)::
             | u32 psq_rows | u32 threat_rows | u32 pp_rows
             | u8 head_stacks | u8 head_outputs | u32 meta_len
             | u64 payload_len | 32-byte sha256(meta || payload)
-    meta    = utf-8 JSON (untrusted size-bounded; scale/export metadata)
-    payload = concatenated sections in SECTION order
+    meta    = UTF-8 JSON object with the score transform and export metadata
+    payload = concatenated arrays in SECTIONS order
 
-Section kinds: ``p9``/``p7``/``p6`` = signed packed fields when
-flags & FLAG_PACKED else the matching int16/int8 raw array; ``i8``/``i16``/
-``i32`` = raw little-endian arrays. The packed payload is lossless relative
-to the same bounded integer model, per storage.quality_claim.
+Packed sections use signed 9-, 7- or 6-bit fields in little-endian bit
+order. Raw sections use the corresponding little-endian runtime integers.
 """
 
 from __future__ import annotations
@@ -51,11 +30,13 @@ from engine.features import (
     HEAD_L2,
     HEAD_OUT,
     HEAD_STACKS,
+    LEAF_NEURAL_BOUND,
     PP_COEF_ABS_LIMIT,
     PP_ROWS,
     PP_RUNTIME_DTYPE,
     PP_STORAGE_BITS,
     PSQ_COEF_ABS_LIMIT,
+    PSQ_MAX_ACTIVE,
     PSQ_ROWS,
     PSQ_RUNTIME_DTYPE,
     PSQ_STORAGE_BITS,
@@ -77,95 +58,76 @@ class ModelFormatError(ValueError):
     """Raised when a model blob fails header, hash or range validation."""
 
 
-# ---------------------------------------------------------------------------
 # Signed fixed-width codec (little-endian bit stream, two's complement)
-# ---------------------------------------------------------------------------
+
+
+def _check_bits(bits: int) -> None:
+    if not isinstance(bits, int) or isinstance(bits, bool) or not 2 <= bits <= 16:
+        raise ValueError("bits must be an integer in [2, 16]")
 
 
 def _field_range(bits: int) -> tuple[int, int]:
     return -(1 << (bits - 1)), (1 << (bits - 1)) - 1
 
 
-# Fields per decode chunk. A single-shot vectorized decode materialises
-# count*bits uint64 intermediates — ~3.9 GB transient for the 30.6M-field
-# threat section, over the platform's 2 GB cap. The bitstream is
-# field-contiguous, so decoding in whole-field chunks keeps the oracle's
-# exact semantics while bounding the per-chunk working set at ~175 MB
-# (worst contract width: 9 bits). ``2**20`` is a multiple of 8, so chunk
-# boundaries are byte-aligned for every supported field width (2..16):
-# only the final chunk of a section can carry terminal padding, exactly as
-# in a single-shot decode.
+# Multiples of eight keep all chunk boundaries byte-aligned. Only the last
+# chunk can need padding, even for the 30.6 million seven-bit threat weights.
 DECODE_CHUNK_FIELDS = 1 << 20
 
 
 def pack_signed(values: Any, bits: int) -> bytes:
-    """Vectorized signed packing; byte-identical to the spec oracle."""
-    if not isinstance(bits, int) or isinstance(bits, bool) or not 2 <= bits <= 16:
-        raise ValueError("bits must be an integer in [2, 16]")
+    """Pack signed integers in two's complement, least significant bit first."""
+    _check_bits(bits)
     v = np.asarray(values)
-    if v.dtype == np.bool_ or not np.issubdtype(v.dtype, np.integer):
-        raise TypeError("values must be integers")
-    v = v.astype(np.int64).ravel()
-    n = v.size
-    if n == 0:
+    if not v.size:
         return b""
+    if not np.issubdtype(v.dtype, np.integer):
+        raise TypeError("values must be integers")
+    v = v.ravel()
     lo, hi = _field_range(bits)
-    if v.min() < lo or v.max() > hi:
+    if int(v.min()) < lo or int(v.max()) > hi:
         raise ValueError(f"value outside the signed {bits}-bit range")
-    u = (v & ((1 << bits) - 1)).astype(np.uint64)
-    planes = ((u[:, None] >> np.arange(bits, dtype=np.uint64)) & np.uint64(1)).astype(np.uint8)
-    return np.packbits(planes.ravel(), bitorder="little").tobytes()
+    shifts = np.arange(bits, dtype=np.uint16)
+    out = bytearray()
+    for start in range(0, v.size, DECODE_CHUNK_FIELDS):
+        chunk = v[start : start + DECODE_CHUNK_FIELDS].astype(np.uint16)
+        planes = (chunk[:, None] >> shifts) & 1
+        out.extend(np.packbits(planes, bitorder="little").tobytes())
+    return bytes(out)
 
 
-def _unpack_chunk(data: bytes, count: int, bits: int) -> np.ndarray:
-    """Decode one byte-aligned run of at most ``DECODE_CHUNK_FIELDS`` fields.
-
-    This is the entire vectorized decode applied to a bounded slice; every
-    larger decode is a loop over calls to this function, so no call site can
-    reintroduce a section-scale uint64 materialisation.
-    """
-    if len(data) != (count * bits + 7) // 8:
-        raise ValueError("packed byte length does not match count and bits")
-    raw = np.unpackbits(np.frombuffer(bytes(data), dtype=np.uint8), bitorder="little")
-    if count * bits:
-        if raw[count * bits :].any():
-            raise ValueError("nonzero terminal padding")
-        fields = raw[: count * bits].reshape(count, bits).astype(np.uint64)
-        u = (fields << np.arange(bits, dtype=np.uint64)).sum(axis=1)
-        sign = np.uint64(1 << (bits - 1))
-        return np.where(u & sign, u.astype(np.int64) - (1 << bits), u.astype(np.int64))
-    return np.zeros(0, dtype=np.int64)
+def _unpack_chunk(data: memoryview, count: int, bits: int) -> np.ndarray:
+    raw = np.unpackbits(np.frombuffer(data, dtype=np.uint8), bitorder="little")
+    if raw[count * bits :].any():
+        raise ValueError("nonzero terminal padding")
+    # A negative weight on the sign bit decodes two's complement directly.
+    weights = 1 << np.arange(bits, dtype=np.int32)
+    weights[-1] *= -1
+    return raw[: count * bits].reshape(count, bits) @ weights
 
 
 def unpack_signed(data: bytes, count: int, bits: int) -> np.ndarray:
-    """Vectorized signed unpacking; identical semantics to the spec oracle.
-
-    Decodes in ``DECODE_CHUNK_FIELDS``-field chunks: mid-chunks end on field
-    boundaries (byte-aligned, zero padding) and the final chunk carries —
-    and validates — the terminal padding bits, exactly as the oracle does on
-    the whole stream.
-    """
-    if not isinstance(bits, int) or isinstance(bits, bool) or not 2 <= bits <= 16:
-        raise ValueError("bits must be an integer in [2, 16]")
+    """Decode signed fields and reject nonzero padding in the last byte."""
+    _check_bits(bits)
     if not isinstance(count, int) or isinstance(count, bool) or count < 0:
         raise ValueError("count must be a nonnegative integer")
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError("data must be bytes")
     if len(data) != (count * bits + 7) // 8:
         raise ValueError("packed byte length does not match count and bits")
+    view = memoryview(data)
     out = np.empty(count, dtype=np.int64)
     for start in range(0, count, DECODE_CHUNK_FIELDS):
         c = min(DECODE_CHUNK_FIELDS, count - start)
         b0 = start * bits // 8
         b1 = ((start + c) * bits + 7) // 8
-        out[start : start + c] = _unpack_chunk(data[b0:b1], c, bits)
+        out[start : start + c] = _unpack_chunk(view[b0:b1], c, bits)
     return out
 
 
 def pack_signed_slow(values, bits: int) -> bytes:
-    """Scalar fallback sharing the oracle's exact semantics."""
-    if not isinstance(bits, int) or isinstance(bits, bool) or not 2 <= bits <= 16:
-        raise ValueError("bits must be an integer in [2, 16]")
+    """Scalar reference for the vectorized codec."""
+    _check_bits(bits)
     lo, hi = _field_range(bits)
     mask = (1 << bits) - 1
     out = bytearray()
@@ -187,9 +149,8 @@ def pack_signed_slow(values, bits: int) -> bytes:
 
 
 def unpack_signed_slow(data: bytes, count: int, bits: int) -> list[int]:
-    """Scalar fallback sharing the oracle's exact semantics."""
-    if not isinstance(bits, int) or isinstance(bits, bool) or not 2 <= bits <= 16:
-        raise ValueError("bits must be an integer in [2, 16]")
+    """Scalar reference for the vectorized codec."""
+    _check_bits(bits)
     if not isinstance(count, int) or isinstance(count, bool) or count < 0:
         raise ValueError("count must be a nonnegative integer")
     if not isinstance(data, bytes):
@@ -213,9 +174,7 @@ def unpack_signed_slow(data: bytes, count: int, bits: int) -> list[int]:
     return out
 
 
-# ---------------------------------------------------------------------------
 # Model container
-# ---------------------------------------------------------------------------
 
 # (field name, kind, shape, coefficient bound). ``pK`` packs at K bits when
 # FLAG_PACKED is set and stores the runtime dtype raw otherwise.
@@ -234,10 +193,31 @@ SECTIONS: tuple[tuple[str, str, tuple[int, ...], int | None], ...] = (
     ("psqt_b", "i32", (HEAD_STACKS,), None),
 )
 
-_KIND_RUNTIME = {"p9": PSQ_RUNTIME_DTYPE, "p7": THREAT_RUNTIME_DTYPE, "p6": PP_RUNTIME_DTYPE}
+_KIND_RUNTIME = {
+    "p9": PSQ_RUNTIME_DTYPE,
+    "p7": THREAT_RUNTIME_DTYPE,
+    "p6": PP_RUNTIME_DTYPE,
+    "i8": np.int8,
+    "i16": np.int16,
+    "i32": np.int32,
+}
 _KIND_BITS = {"p9": PSQ_STORAGE_BITS, "p7": THREAT_STORAGE_BITS, "p6": PP_STORAGE_BITS}
-_KIND_RAW = {"i8": np.int8, "i16": np.int16, "i32": np.int32}
-_KIND_FALLBACK = {"p9": np.int16, "p7": np.int8, "p6": np.int8}
+
+# Two int32 biases, the final dot product and half the PSQT difference.
+_MAX_RAW = 2 * (1 << 31) + (HEAD_L1 + HEAD_L2) * 2 * 127**2 + PSQ_MAX_ACTIVE * (1 << 15)
+_MAX_SCALE = (2**63 - 1) // _MAX_RAW
+
+
+def _check_meta(meta: dict) -> None:
+    if not isinstance(meta, dict):
+        raise ModelFormatError("metadata must be a JSON object")
+    for key, lo, hi in (
+        ("scale_num", -_MAX_SCALE, _MAX_SCALE),
+        ("scale_shift", 0, 63),
+        ("neural_bound", 0, LEAF_NEURAL_BOUND),
+    ):
+        if key in meta and (type(meta[key]) is not int or not lo <= meta[key] <= hi):
+            raise ModelFormatError(f"{key} must be an integer in [{lo}, {hi}]")
 
 
 class Model(dict):
@@ -247,10 +227,8 @@ class Model(dict):
 def _encode_section(arr: np.ndarray, kind: str, packed: bool) -> bytes:
     if kind in _KIND_BITS and packed:
         return pack_signed(arr.ravel(), _KIND_BITS[kind])
-    dtype = _KIND_FALLBACK.get(kind, _KIND_RAW.get(kind))
-    if dtype is None:
-        raise ModelFormatError(f"unknown section kind {kind}")
-    return np.ascontiguousarray(arr.astype(dtype)).tobytes()
+    dtype = np.dtype(_KIND_RUNTIME[kind]).newbyteorder("<")
+    return np.ascontiguousarray(arr, dtype=dtype).tobytes()
 
 
 def _decode_section(
@@ -261,60 +239,86 @@ def _decode_section(
     packed: bool,
     limit: int | None,
 ) -> tuple[np.ndarray, int]:
-    """Decode one section to its runtime dtype; returns (flat, nbytes).
-
-    Packed sections stream through ``_unpack_chunk`` in
-    ``DECODE_CHUNK_FIELDS``-field chunks directly into the runtime array —
-    the full-section int64 frame never exists. Coefficient bounds are
-    enforced on each decoded chunk *before* the narrowing cast.
-    """
+    """Decode into native, writable arrays. Check each chunk before narrowing."""
+    dtype = np.dtype(_KIND_RUNTIME[kind])
     if kind in _KIND_BITS and packed:
         bits = _KIND_BITS[kind]
         nbytes = (count * bits + 7) // 8
-        out = np.empty(count, dtype=_KIND_RUNTIME[kind])
+        out = np.empty(count, dtype=dtype)
         for start in range(0, count, DECODE_CHUNK_FIELDS):
             c = min(DECODE_CHUNK_FIELDS, count - start)
             b0 = start * bits // 8
             b1 = ((start + c) * bits + 7) // 8
-            flat = _unpack_chunk(bytes(buf[b0:b1]), c, bits)
+            flat = _unpack_chunk(buf[b0:b1], c, bits)
             if limit is not None:
                 peak = int(np.abs(flat).max()) if flat.size else 0
                 if peak > limit:
                     raise ModelFormatError(f"section {name}: |{peak}| exceeds bound {limit}")
             out[start : start + c] = flat
         return out, nbytes
-    dtype = _KIND_FALLBACK.get(kind, _KIND_RAW.get(kind))
-    itemsize = np.dtype(dtype).itemsize
-    nbytes = count * itemsize
-    flat = np.frombuffer(bytes(buf[:nbytes]), dtype=dtype)
-    if limit is not None and flat.size:
-        peak = int(np.abs(flat.astype(np.int64)).max())
-        if peak > limit:
-            raise ModelFormatError(f"section {name}: |{peak}| exceeds bound {limit}")
-    runtime = _KIND_RUNTIME.get(kind, dtype)
-    return flat.astype(runtime), nbytes
+    nbytes = count * dtype.itemsize
+    flat = np.frombuffer(buf[:nbytes], dtype=dtype.newbyteorder("<"))
+    if limit is not None and (int(flat.min()) < -limit or int(flat.max()) > limit):
+        raise ModelFormatError(f"section {name}: coefficient outside [{-limit}, {limit}]")
+    return flat.astype(dtype), nbytes
 
 
-def write_model(model: dict, *, packed: bool = True, meta: dict | None = None) -> bytes:
-    """Serialize a model to the canonical container; validates ranges first."""
-    payload = bytearray()
+def validate_model(model: dict, meta: dict | None = None) -> None:
+    """Check in-memory sections before converting any coefficients to narrower types."""
+    _check_meta(model.get("_meta", {}) if meta is None else meta)
     for name, kind, shape, limit in SECTIONS:
         arr = np.asarray(model[name])
         if arr.shape != shape:
             raise ModelFormatError(f"section {name}: shape {arr.shape} != {shape}")
-        if limit is not None:
-            peak = int(np.abs(arr.astype(np.int64)).max()) if arr.size else 0
-            if peak > limit:
-                raise ModelFormatError(f"section {name}: |{peak}| exceeds bound {limit}")
-        payload += _encode_section(arr, kind, packed)
-    # FR4: ``meta or ...`` would silently drop an explicitly empty dict
-    # (falsy) back to ``model["_meta"]``.  Explicit {} must write {} —
-    # the loader-side leaf defaults are the deployed constants anyway.
-    meta_json = json.dumps(
-        model.get("_meta", {}) if meta is None else meta, sort_keys=True
-    ).encode()
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise ModelFormatError(f"section {name}: expected integer coefficients")
+        dtype = np.iinfo(_KIND_RUNTIME[kind])
+        lo, hi = (dtype.min, dtype.max) if limit is None else (-limit, limit)
+        if int(arr.min()) < lo or int(arr.max()) > hi:
+            raise ModelFormatError(f"section {name}: coefficient outside [{lo}, {hi}]")
+
+
+def _weight_fields(bias_name: str):
+    # Both evaluators store heads by output. RXF1 stores them by input.
+    fields = {"bias": bias_name, "psq": "psq_w", "thr": "thr_w", "pp": "pp_w"}
+    for name, kind, _, _ in SECTIONS:
+        yield name, fields.get(name, name.removeprefix("head_")), _KIND_RUNTIME[kind]
+
+
+def _transpose_head(name: str, array: np.ndarray) -> np.ndarray:
+    # The second layer is square, so its shape alone cannot tell us to transpose.
+    return array.swapaxes(1, 2) if name.startswith("head_w") else array
+
+
+def model_sections(weights, *, bias_name: str = "bias") -> dict[str, np.ndarray]:
+    """Preserve source widths until write_model checks the coefficient ranges."""
+    return {
+        name: np.ascontiguousarray(_transpose_head(name, getattr(weights, field)))
+        for name, field, _ in _weight_fields(bias_name)
+    }
+
+
+def weight_arrays(model: dict, *, bias_name: str = "bias") -> dict[str, np.ndarray]:
+    """Return validated, contiguous arrays in evaluator order."""
+    validate_model(model)
+    return {
+        field: np.ascontiguousarray(_transpose_head(name, np.asarray(model[name])), dtype=dtype)
+        for name, field, dtype in _weight_fields(bias_name)
+    }
+
+
+def write_model(model: dict, *, packed: bool = True, meta: dict | None = None) -> bytes:
+    """Serialize a model in canonical section order."""
+    if meta is None:
+        meta = model.get("_meta", {})
+    validate_model(model, meta)
+    meta_json = json.dumps(meta, sort_keys=True, allow_nan=False).encode()
+    payload = bytearray()
+    for name, kind, _, _ in SECTIONS:
+        payload += _encode_section(np.asarray(model[name]), kind, packed)
     flags = FLAG_PACKED if packed else 0
-    digest = hashlib.sha256(meta_json + payload).digest()
+    digest = hashlib.sha256(meta_json)
+    digest.update(payload)
     header = _HEADER.pack(
         MAGIC,
         FORMAT_VERSION,
@@ -327,7 +331,7 @@ def write_model(model: dict, *, packed: bool = True, meta: dict | None = None) -
         HEAD_OUT,
         len(meta_json),
         len(payload),
-        digest,
+        digest.digest(),
     )
     return header + meta_json + payload
 
@@ -367,15 +371,20 @@ def read_model(blob: bytes, *, require_canonical: bool = True) -> Model:
         raise ModelFormatError("model dimensions do not match the canonical F512 schema")
     if len(blob) != HEADER_BYTES + meta_len + payload_len:
         raise ModelFormatError("model length does not match header")
-    meta_bytes = blob[HEADER_BYTES : HEADER_BYTES + meta_len]
-    payload = blob[HEADER_BYTES + meta_len :]
-    if hashlib.sha256(meta_bytes + payload).digest() != digest:
-        raise ModelFormatError("payload hash mismatch")
-    meta = json.loads(meta_bytes or b"{}")
-
     packed = bool(flags & FLAG_PACKED)
+    if payload_len != payload_accounting(packed=packed)["numeric_payload_bytes"]:
+        raise ModelFormatError("payload length does not match model dimensions")
+    body = memoryview(blob)[HEADER_BYTES:]
+    if hashlib.sha256(body).digest() != digest:
+        raise ModelFormatError("payload hash mismatch")
+    try:
+        meta = json.loads(bytes(body[:meta_len]) or b"{}")
+    except (ValueError, RecursionError) as exc:
+        raise ModelFormatError("invalid model metadata") from exc
+    _check_meta(meta)
+
     model = Model()
-    view = memoryview(payload)
+    view = body[meta_len:]
     offset = 0
     for name, kind, shape, limit in SECTIONS:
         count = int(np.prod(shape))
@@ -386,11 +395,6 @@ def read_model(blob: bytes, *, require_canonical: bool = True) -> Model:
         raise ModelFormatError("trailing bytes after last section")
     model["_meta"] = meta
     return model
-
-
-# ---------------------------------------------------------------------------
-# Byte accounting (mirrors validate_spec.payload; tests diff it vs the JSON)
-# ---------------------------------------------------------------------------
 
 
 def payload_accounting(

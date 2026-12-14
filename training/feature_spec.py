@@ -1,42 +1,14 @@
-"""Single versioned feature/evaluator schema for RX-FINAL F512-EF-K12-16/32.
-
-This module is the ONE source of truth for the deployed feature contract.
-It generates the canonical schema artifact
-``training/schema/f512_ef_k12_16_32.v1.json`` whose sha256 prefix is the
-``schema_id`` recorded in checkpoints, exports and data manifests.
-
-Constants are *generated from* ``spec/RX_FINAL_PLAN/architecture.json`` (the
-authoritative packet); nothing here is restated from memory.  Encoders
-(``training/features.py``), the trainer (``training/model.py``), the integer
-evaluator (``training/int_eval.py``), the export writer
-(``training/export.py``) and the Numba runtime (``training/numba_rt.py``)
-are all generated from / validated against this schema.  The engine-side
-encoder ``engine/features.py`` consumes the same artifact.
-
-Spec references: docs/architecture.md section 4,
-spec/RX_FINAL_PLAN/architecture.json.
-"""
+"""Derive the F512 feature schema and its identifier from architecture.json."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ARCHITECTURE_JSON = os.path.join(REPO_ROOT, "spec", "RX_FINAL_PLAN", "architecture.json")
-SCHEMA_DIR = os.path.join(REPO_ROOT, "training", "schema")
+ARCHITECTURE_JSON = Path(__file__).with_name("architecture.json")
 SCHEMA_VERSION = "rx-final-2"
-
-# Deterministic source pin for the filtered-threat definition.  The
-# full_threats.{h,cpp} blobs at this revision are mirrored verbatim in
-# training/reference/ (git blob sha1 of the .cpp verified against
-# spec/RX_FINAL_PLAN/resources.json: ac4f79da58c983e1a46c989697428e4edf1abbdf).
-THREAT_SOURCE_PIN = (
-    "official-stockfish/Stockfish@59aae690f91d6f69aac194f447d84b4a2c3be778:"
-    "src/nnue/features/full_threats.{h,cpp}"
-)
 
 
 @dataclass(frozen=True)
@@ -79,14 +51,12 @@ class NumericContract:
     square_activation_shift: int
     accumulator_dtype: str
     accumulator_proven_abs_bound: int
-    # Exported scalar->score transform.  Versioned inside the export header;
-    # scalar is a signed rescale-domain integer.  u = sigmoid(scalar / 2^p)
-    # is the *training* coordinate; the deployed cp transform is
-    # cp = clamp(scalar * cp_num >> cp_shift, -score_bound, +score_bound).
+    # Training uses sigmoid(scalar / 2**p). Search rescales the raw score
+    # to centipawns and clips it below the first mate score.
     scalar_u_log2_divisor: int
     cp_num: int
     cp_shift: int
-    score_bound: int  # strictly inside the mate band
+    score_bound: int
     mate_band_start: int
 
 
@@ -120,22 +90,14 @@ class FeatureSpec:
         return json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()
 
     def schema_dict(self) -> dict:
-        """The full schema as a dict: canonical fields + ``schema_id``.
-
-        FR2-B3: every producer that stamps a feature schema MUST derive it
-        here — never by loading a possibly-stale on-disk artifact.  The
-        JSON artifact is a *derived* copy (``write_artifact``), not the
-        source of truth."""
+        """Build the versioned artifact directly from the active schema."""
         return {"schema_id": self.schema_id, **json.loads(self.canonical_json())}
 
-    def write_artifact(self, directory: str = SCHEMA_DIR) -> str:
-        os.makedirs(directory, exist_ok=True)
-        fname = f"f512_ef_k12_16_32.{self.schema_version}.json"
-        path = os.path.join(directory, fname)
-        payload = {"schema_id": self.schema_id, **json.loads(self.canonical_json())}
-        with open(path, "wb") as fh:
-            fh.write(json.dumps(payload, indent=2, sort_keys=True).encode() + b"\n")
-        return path
+    def write_artifact(self, directory: str) -> str:
+        output = Path(directory) / f"f512_ef_k12_16_32.{self.schema_version}.json"
+        output.parent.mkdir(exist_ok=True, parents=True)
+        output.write_text(json.dumps(self.schema_dict(), indent=2, sort_keys=True) + "\n")
+        return str(output)
 
 
 def load_spec() -> FeatureSpec:
@@ -160,8 +122,7 @@ def load_spec() -> FeatureSpec:
         coefficient_abs_limit=int(f["psq"]["coefficient_abs_limit"]),
         storage_bits=int(f["psq"]["lossless_storage_bits"]),
         max_active_bound=32,  # one per on-board piece incl. kings
-        # factorizer: same piece-square identity with bucket conditioning and
-        # king-side mirror removed -> 2 relcolours * 6 pt * 64 sq
+        # Drop the bucket but retain the normalised piece and square.
         factorizer_rows=2 * 6 * 64,
     )
     threats = RowSpace(
@@ -171,8 +132,7 @@ def load_spec() -> FeatureSpec:
         coefficient_abs_limit=int(f["threats"]["coefficient_abs_limit"]),
         storage_bits=int(f["threats"]["lossless_storage_bits"]),
         max_active_bound=int(f["threats"]["max_active_bound"]),
-        # factorizer: identity-orientation index (perspective flip and
-        # king-side mirror collapsed); same table space.
+        # Reflected attacks share the lowest valid row ID.
         factorizer_rows=int(f["threats"]["rows"]),
     )
     pawn_pairs = RowSpace(
@@ -182,8 +142,7 @@ def load_spec() -> FeatureSpec:
         coefficient_abs_limit=int(f["pawn_pairs"]["coefficient_abs_limit"]),
         storage_bits=int(f["pawn_pairs"]["lossless_storage_bits"]),
         max_active_bound=int(f["pawn_pairs"]["max_active_bound"]),
-        # factorizer: unordered physical square pair with relcolour removed.
-        factorizer_rows=372,  # verified by encoder construction
+        factorizer_rows=372,  # unordered square pairs, ignoring colour
     )
     head = HeadSpec(
         material_stacks=int(h["material_stacks"]),
@@ -208,20 +167,8 @@ def load_spec() -> FeatureSpec:
         square_activation_shift=int(n["square_activation_shift"]),
         accumulator_dtype=f["accumulator"]["dtype"],
         accumulator_proven_abs_bound=int(f["accumulator"]["proven_abs_bound"]),
-        # u = sigmoid(raw / 2^divisor).  divisor=8 puts the raw scalar in
-        # ~centipawn units (s=256, vs the BCE-fitted teacher s~=275), so the
-        # integer head only needs |raw| ~ 2k for the full useful u range —
-        # reachable under AdamW drift in thousands (not millions) of steps.
-        # The deployed cp transform raw -> cp = raw*cp_num >> cp_shift maps
-        # the s=256 domain onto the fitted s=275 teacher convention.
+        # Train against sigmoid(raw / 256) and convert to the teacher's cp scale on export.
         scalar_u_log2_divisor=8,
-        # Deployed leaf constants are read from the authoritative JSON
-        # (numeric_contract.leaf_transform_export_defaults, added by the
-        # the JSON is the single source of truth).
-        # Deployed score clamp: mate-in-N scores occupy [27952, 30000)
-        # (engine/tt.py MATE=30000, MATE_IN_MAX=MATE-2048).  A clamped neural
-        # score must never equal a mate sentinel, so score_bound is one below
-        # the band start (engine/evaluate.py NEURAL_BOUND mirrors this).
         cp_num=int(n["leaf_transform_export_defaults"]["scale_num"]),
         cp_shift=int(n["leaf_transform_export_defaults"]["scale_shift"]),
         score_bound=int(n["leaf_transform_export_defaults"]["neural_bound"]),
@@ -255,15 +202,14 @@ def load_spec() -> FeatureSpec:
 
 
 def sanity_check(spec: FeatureSpec) -> None:
-    """Assertions the schema itself must satisfy before anyone consumes it."""
+    """Check dimensions, accumulator bounds and packed table sizes."""
     assert spec.channels == 512 and spec.half_channels == 256
     assert len(spec.king_bucket_map) == 8 and all(len(r) == 8 for r in spec.king_bucket_map)
     assert spec.king_buckets == 12
-    # 12 buckets * 2 relcolour * 6 piece types * 64 squares
+    assert all(0 <= bucket < spec.king_buckets for row in spec.king_bucket_map for bucket in row)
     assert spec.psq.rows == spec.king_buckets * 2 * 6 * 64 == 9216
     assert spec.threats.rows == 59808
     assert spec.pawn_pairs.rows == 1488
-    # accumulator safety construction from spec section 4.4
     bound = (
         spec.psq.max_active_bound * spec.psq.coefficient_abs_limit
         + spec.threats.max_active_bound * spec.threats.coefficient_abs_limit
@@ -275,7 +221,6 @@ def sanity_check(spec: FeatureSpec) -> None:
         spec.head.first_activation_concat + spec.head.second_activation_concat
         == spec.head.skip_concat_outputs
     )
-    # packed byte accounting must equal the authoritative packet numbers
     packed = (
         (spec.psq.rows * spec.channels * spec.psq.storage_bits + 7) // 8
         + (spec.threats.rows * spec.channels * spec.threats.storage_bits + 7) // 8
@@ -287,7 +232,4 @@ def sanity_check(spec: FeatureSpec) -> None:
 
 SPEC = load_spec()
 
-if __name__ == "__main__":
-    sanity_check(SPEC)
-    print(SPEC.write_artifact())
-    print("schema_id:", SPEC.schema_id)
+sanity_check(SPEC)

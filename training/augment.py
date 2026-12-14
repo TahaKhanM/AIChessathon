@@ -1,22 +1,4 @@
-"""Label-preserving augmentation (spec section 9).
-
-Implemented transforms:
-
-* ``colour_swap`` — vertical mirror + colour exchange (``board.mirror()``).
-  Always an exact chess symmetry: move graph, pawn direction, EP legality,
-  castling geometry and counters are preserved.  Stored values are
-  invariant: white/black perspectives are renamed, u/WDL/cp/mate are not
-  flipped (flipping name and value is the classic double-flip).
-* ``mirror_files`` — horizontal file mirror.  NOT applied when orthodox
-  castling rights are live (a mirrored king on the d-file is not a legal
-  standard-chess castling state, so the transform is not automatically
-  label-preserving) or when an EP square is set, unless the caller opts in
-  with ``force=True`` for variant data.  Callers get ``None`` back.
-
-Augmented records are *derived* records: they carry a derivation_chain entry
-and keep the source ``split_group``/cluster membership so they can never
-leak across splits.
-"""
+"""Transform positions and moves while keeping labels and split groups aligned."""
 
 from __future__ import annotations
 
@@ -33,91 +15,45 @@ def colour_swap(board: chess.Board) -> chess.Board:
 
 
 def mirror_files(board: chess.Board, *, force: bool = False) -> chess.Board | None:
-    """Horizontal mirror; None when not provably label-preserving."""
-    if not force:
-        if board.castling_rights:
-            return None  # live orthodox castling: not a safe symmetry
-        if board.ep_square is not None:
-            return None  # EP legality under mirror not assumed
-    new = board.copy(stack=False)
-    # mirror files: sq -> sq ^ 7
-    pmap: dict[int, chess.Piece] = {}
-    for sq, p in board.piece_map().items():
-        pmap[sq ^ 7] = p
-    new.set_piece_map(pmap)
-    new.castling_rights = 0
-    for flag, sq in (
-        (chess.BB_H1, chess.H1),
-        (chess.BB_A1, chess.A1),
-        (chess.BB_H8, chess.H8),
-        (chess.BB_A8, chess.A8),
-    ):
-        if board.castling_rights & flag:
-            new.castling_rights |= chess.BB_SQUARES[sq ^ 7]
-    new.ep_square = board.ep_square ^ 7 if board.ep_square is not None else None
-    return new if new.is_valid() else None
+    """Skip positions with castling rights or en passant unless forced."""
+    if not force and (board.castling_rights or board.ep_square is not None):
+        return None
+    mirrored = board.transform(chess.flip_horizontal)
+    return mirrored if mirrored.is_valid() else None
 
 
-def _map_observation_color_swap(obs: dict) -> dict:
-    """Recolour an observation for ``board.mirror()``.
-
-    Colour swap exchanges which *side* a fixed-colour perspective names,
-    so the stored value is INVARIANT: perspective flips white<->black and
-    u/cp/mate/wdl stay exactly as recorded.  (Flipping name AND value is
-    the classic double-flip — it inverts every label.)  Colour-relative
-    perspectives (side_to_move, parent_side_to_move) need no change at
-    all.  Moves in ``action_uci`` map by vertical flip (sq ^ 56).
-    """
-    o = dict(obs)
-    if o["perspective"] == "white":
-        o["perspective"] = "black"
-    elif o["perspective"] == "black":
-        o["perspective"] = "white"
-    # side_to_move / parent_side_to_move are colour-relative already
-    if o.get("action_uci"):
-        m = chess.Move.from_uci(o["action_uci"])
-        o["action_uci"] = chess.Move(
-            m.from_square ^ 56, m.to_square ^ 56, promotion=m.promotion
-        ).uci()
-    return o
-
-
-def _map_observation_mirror(obs: dict) -> dict:
-    o = dict(obs)
-    if o.get("action_uci"):
-        m = chess.Move.from_uci(o["action_uci"])
-        o["action_uci"] = chess.Move(
-            m.from_square ^ 7, m.to_square ^ 7, promotion=m.promotion
-        ).uci()
-    return o
+def _map_observation(obs: dict, transform: str) -> dict:
+    mapped = dict(obs)
+    if transform == "colour_swap":
+        # Renaming a fixed-colour perspective already preserves its score.
+        perspective = obs["perspective"]
+        mapped["perspective"] = {"white": "black", "black": "white"}.get(perspective, perspective)
+    if obs.get("parent_record_id"):
+        mapped["parent_record_id"] = f"{obs['parent_record_id']}#{transform}"
+    if obs.get("action_uci"):
+        move = chess.Move.from_uci(obs["action_uci"])
+        if move:
+            flip = 56 if transform == "colour_swap" else 7
+            mapped["action_uci"] = chess.Move(
+                move.from_square ^ flip, move.to_square ^ flip, move.promotion, move.drop
+            ).uci()
+    return mapped
 
 
 def augment_record(rec: dict, board: chess.Board, transform: str) -> dict | None:
-    """Return a derived record under ``transform`` or None if inapplicable.
-
-    transform in {"colour_swap", "mirror_files"}.
-    """
+    """Return a derived record or None if the transform is unsafe."""
     if transform == "colour_swap":
         nb = colour_swap(board)
-        obs_fn = _map_observation_color_swap
     elif transform == "mirror_files":
         nb = mirror_files(board)
         if nb is None:
             return None
-        obs_fn = _map_observation_mirror
     else:
         raise ValueError(transform)
 
-    new = {
-        "schema_version": rec["schema_version"],
-        "record_id": rec["record_id"] + f"#{transform}",
-        "position": dict(rec["position"]),
-        "source": dict(rec["source"]),
-        "observations": [obs_fn(o) for o in rec["observations"]],
-        "legal_actions_enumerated": rec.get("legal_actions_enumerated", False),
-        "split": rec.get("split"),
-    }
-    new["position"]["fen4"] = canonical_board_key(nb)
+    position = {**rec["position"], "fen4": canonical_board_key(nb)}
+    if position.get("absolute_ply") is not None and transform == "colour_swap":
+        position["absolute_ply"] ^= 1
     src = dict(rec["source"])
     chain = list(src.get("derivation_chain", []))
     chain.append(
@@ -129,8 +65,13 @@ def augment_record(rec: dict, board: chess.Board, transform: str) -> dict | None
     )
     src["derivation_chain"] = chain
     src["original_position_id"] = rec["source"]["original_position_id"] + f"#{transform}"
-    new["source"] = src
-    return new
+    return {
+        **rec,
+        "record_id": f"{rec['record_id']}#{transform}",
+        "position": position,
+        "source": src,
+        "observations": [_map_observation(o, transform) for o in rec["observations"]],
+    }
 
 
 def augmented_id(rec: dict, transform: str) -> str:

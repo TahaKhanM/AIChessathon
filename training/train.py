@@ -1,18 +1,11 @@
-"""Training driver: records -> batches -> fake-quant training -> export.
-
-Implements the W04 pipeline end to end:
-
-    shards -> dedup/split -> encode (schema) -> train (fake-quant)
-           -> fold/integerize -> RXF1 export -> Numba runtime parity
-
-Stage A (spec 10.2) is the target here: reproduction and semantic pilot on
-a small real shard — the gate is semantic correctness, not loss quality.
-"""
+"""Run a small CPU experiment from typed position shards through RXF1 export."""
 
 from __future__ import annotations
 
+import math
 import os
 import time
+from collections import Counter
 
 import chess
 import numpy as np
@@ -23,9 +16,9 @@ from training.features import FeatureEncoder, Encoded
 from training.feature_spec import SPEC
 from training.labels import record_targets
 from training.model import Batch, F512Model, LR_QAT, TrainConfig
-from training.records import load_shard
+from training.records import RECORD_SCHEMA_VERSION, load_shard
 from training.sampler import MixtureSampler
-from training.splits import assign_splits
+from training.splits import assert_no_leakage, assign_splits
 
 
 def board_of(rec: dict) -> chess.Board:
@@ -33,19 +26,10 @@ def board_of(rec: dict) -> chess.Board:
     hm = pos.get("halfmove_clock")
     fm = pos.get("fullmove_number")
     fen = pos["fen4"] + f" {hm if hm is not None else 0} {fm if fm is not None else 1}"
-    # variant comes from the record — a chess960 position parsed as
-    # orthodox silently changes the position's legality/castling state.
-    # "standard" and "chess960" are honoured; ANY other tag is rejected
-    # loudly — a non-orthodox position must never parse as orthodox.
-    v = pos.get("variant", "standard")
-    if v == "chess960":
-        return chess.Board(fen, chess960=True)
-    if v == "standard":
-        return chess.Board(fen, chess960=False)
-    raise ValueError(
-        f"position variant {v!r} cannot be reconstructed as orthodox "
-        "chess — honour it upstream or drop the record"
-    )
+    variant = pos.get("variant", "standard")
+    if variant not in ("standard", "chess960"):
+        raise ValueError(f"unsupported chess variant {variant!r}")
+    return chess.Board(fen, chess960=variant == "chess960")
 
 
 def build_batch(
@@ -72,7 +56,7 @@ def build_batch(
         heads[i] = enc.head
         stm_white = b.turn == chess.WHITE
         tgts = record_targets(rec, stm_white)
-        # value targets exclude results: a game outcome feeds L_result only
+        # Avoid counting an outcome twice in the scalar loss.
         u_targets.append([t.u for t in tgts if t.u is not None and not t.is_result])
         u_bounds.append([(t.u_lo, t.u_hi) for t in tgts if t.is_bound])
         wdl_targets.append([t.wdl for t in tgts if t.wdl is not None])
@@ -107,12 +91,16 @@ def run_pilot(
     *,
     out_dir: str,
     config: TrainConfig | None = None,
-    checkpoint_every: int = 25,
+    checkpoint_every: int | None = 25,
     export_name: str = "pilot.rxf1",
     resume: bool = True,
 ) -> dict:
-    """End-to-end Stage-A pilot. Returns the run report dict."""
+    """Train and export. Pass checkpoint_every=None for a disposable run."""
     config = config or TrainConfig()
+    if config.batch_size < 1 or config.epochs < 1 or not (0 < config.lr < math.inf):
+        raise ValueError("epochs, batch size and learning rate must be positive and finite")
+    if checkpoint_every is not None and checkpoint_every < 1:
+        raise ValueError("checkpoint_every must be positive or None")
     os.makedirs(out_dir, exist_ok=True)
     ckpt_root = os.path.join(out_dir, "checkpoints")
 
@@ -120,61 +108,97 @@ def run_pilot(
     shard_manifests = []
     for d in shard_dirs:
         shard = load_shard(d)
+        if (
+            shard.manifest["feature_schema_id"] != SPEC.schema_id
+            or shard.manifest["record_schema_version"] != RECORD_SCHEMA_VERSION
+        ):
+            raise ValueError(f"incompatible shard schema: {d}")
         shard_manifests.append(shard.manifest)
         records.extend(shard.records())
     split_res = assign_splits(records)
+    assert_no_leakage(split_res.kept)
     train_recs = [r for r in split_res.kept if r["split"] == "train"]
+    if not train_recs:
+        raise ValueError("no training records after split assignment")
     dev_recs = [r for r in split_res.kept if r["split"] == "development"]
 
-    encoder = FeatureEncoder()
-    enc_cache: dict[str, Encoded] = {}
-    t0 = time.time()
-    for r in train_recs + dev_recs:
-        enc_cache[r["record_id"]] = encoder.encode(board_of(r))
-    encode_s = time.time() - t0
+    steps_per_epoch = math.ceil(len(train_recs) / config.batch_size)
+    total_steps = steps_per_epoch * config.epochs
+    run_identity = {
+        "training_version": 3,  # pawn threat factors now preserve attack direction
+        "feature_schema_id": SPEC.schema_id,
+        "feature_schema_version": SPEC.schema_version,
+        "record_schema_version": RECORD_SCHEMA_VERSION,
+        "data_manifest": [m["payload_sha256"] for m in shard_manifests],
+        "export_revision": "RXF1/1",
+        "loss_weights": vars(config.loss_weights),
+        "batch_size": config.batch_size,
+        "lr": config.lr,
+        "seed": config.seed,
+    }
+    ck = load_latest(ckpt_root) if resume else None
+    start_step = 0
+    history: list[dict] = []
+    terms, counts = Counter(), Counter()
+    if ck is not None:
+        state = ck.state()
+        for key, value in run_identity.items():
+            if state.get(key) != value:
+                raise ValueError(f"checkpoint mismatch: {key}")
+        if state["step"] != ck.step or ck.step > total_steps:
+            raise ValueError("checkpoint step is inconsistent with the requested run")
+        start_step = ck.step
+        history = state["history"]
+        terms.update(state["epoch_terms"])
+        counts.update(state["epoch_counts"])
 
+    encoder = FeatureEncoder()
+    t0 = time.perf_counter()
+    enc_cache = {r["record_id"]: encoder.encode(board_of(r)) for r in train_recs}
+    encode_s = time.perf_counter() - t0
     families = [r["source"]["lineage_family"] for r in train_recs]
     model = F512Model(SPEC, seed=config.seed)
     sampler = MixtureSampler(families, seed=config.seed)
-    start_step = 0
-    if resume:
-        ck = load_latest(ckpt_root)
-        if ck is not None:
-            params = ck.npz("params.npz")
-            optim = ck.npz("optim.npz")
-            for k in model.params:
-                model.params[k] = params[k]
-                model.m[k] = optim[f"m::{k}"]
-                model.v[k] = optim[f"v::{k}"]
-            st = ck.state()
-            model.step_count = st["step"]
-            sampler.set_state(st["sampler"])
-            start_step = st["step"]
+    if ck is not None:
+        params = ck.npz("params.npz")
+        optim = ck.npz("optim.npz")
+        if int(optim["_step"]) != ck.step:
+            raise ValueError("checkpoint optimizer step mismatch")
+        for k in model.params:
+            model.params[k] = params[k]
+            model.m[k] = optim[f"m::{k}"]
+            model.v[k] = optim[f"v::{k}"]
+        model.step_count = start_step
+        sampler.set_state(state["sampler"])
+        epoch, batch_offset = divmod(start_step, steps_per_epoch)
+        if (sampler.epoch, sampler.offset) != (epoch, batch_offset * config.batch_size):
+            raise ValueError("checkpoint sampler position does not match the optimizer step")
 
-    steps_per_epoch = max(1, len(train_recs) // config.batch_size)
-    total_steps = steps_per_epoch * config.epochs
-    history: list[dict] = []
-    losses_epoch: list[float] = []
     for step in range(start_step, total_steps):
-        idx = sampler.next_batch(config.batch_size)
+        # Keep the partial batch in its own epoch, including after a restart.
+        idx = sampler.next_batch(min(config.batch_size, len(train_recs) - sampler.offset))
         batch = build_batch([train_recs[i] for i in idx], encoder, enc_cache)
         fwd = model.forward(batch, need_grad=True)
-        loss, grads = model.losses(fwd, batch, config.loss_weights)
+        _, grads = model.losses(fwd, batch, config.loss_weights)
         g = model.backward(fwd, batch, grads)
         model.apply_grads(g, config.lr, config.loss_weights)
-        losses_epoch.append(loss)
-        if (step + 1) % steps_per_epoch == 0:
-            ep = (step + 1) // steps_per_epoch
+        terms.update(grads["term_loss"])
+        counts.update(grads["term_counts"])
+        if sampler.offset == 0:
+            coeff = config.loss_weights.coefficients(counts)
             history.append(
                 {
-                    "epoch": ep,
-                    "loss": float(np.mean(losses_epoch)),
-                    "terms": grads["term_loss"],
-                    "counts": grads["term_counts"],
+                    "epoch": sampler.epoch,
+                    "loss": float(sum(coeff[k] * terms[k] for k in coeff)),
+                    "terms": dict(terms),
+                    "counts": dict(counts),
                 }
             )
-            losses_epoch = []
-        if (step + 1) % checkpoint_every == 0 or step + 1 == total_steps:
+            terms.clear()
+            counts.clear()
+        if checkpoint_every is not None and (
+            (step + 1) % checkpoint_every == 0 or step + 1 == total_steps
+        ):
             optim = {f"m::{k}": v for k, v in model.m.items()}
             optim.update({f"v::{k}": v for k, v in model.v.items()})
             save_model_checkpoint(
@@ -185,13 +209,10 @@ def run_pilot(
                 state={
                     "step": step + 1,
                     "sampler": sampler.get_state(),
-                    "feature_schema_id": SPEC.schema_id,
-                    "feature_schema_version": SPEC.schema_version,
-                    "record_schema_version": "rx-final-1",
-                    "data_manifest": [m["payload_sha256"] for m in shard_manifests],
-                    "export_revision": "RXF1/1",
-                    "loss_weights": vars(config.loss_weights),
-                    "seed": config.seed,
+                    "history": history,
+                    "epoch_terms": dict(terms),
+                    "epoch_counts": dict(counts),
+                    **run_identity,
                 },
             )
 
@@ -230,10 +251,7 @@ if __name__ == "__main__":
         "--lr",
         type=float,
         default=LR_QAT,
-        help="default LR_QAT = QAT_GRID_STEP/10 = 0.1 — derived "
-        "from the fq integer grid step (AdamW's m̂/√v̂ step "
-        "is batch-scale invariant, so lr IS the per-step "
-        "movement in grid units; see training.model)",
+        help="AdamW learning rate in quantization grid units",
     )
     args = ap.parse_args()
     rep = run_pilot(

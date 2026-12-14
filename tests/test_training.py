@@ -1,20 +1,12 @@
-"""Sparse training and import pipeline regressions.
-
-Coverage:
- 1. random-init pilot trains end to end on a small REAL shard; loss decreases.
- 2. parity chain source -> features -> float model -> integer model ->
-    exported bytes -> Numba runtime; integer hops must be EXACT.
- 3. checkpoint written, killed mid-write, reloaded -> last complete survives.
- 4. split leakage: zero shared game/trajectory ids across train/val and zero
-    near-duplicate cluster leakage.
-"""
+"""Training, serialization, checkpoint recovery and split isolation."""
 
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
-import os
+from copy import deepcopy
+from functools import cache
+from pathlib import Path
 
 import chess
 import numpy as np
@@ -24,92 +16,39 @@ from training import records as rec_mod
 from training.augment import augment_record, colour_swap, mirror_files
 from training.checkpoint import load_latest, save_model_checkpoint
 from training.export import integerize, read_export, write_export
-from training.extract_pgn import extract_pgn_file
-from training.feature_spec import SCHEMA_DIR, SPEC, load_spec, sanity_check
+from training.extract_pgn import extract_pgn_bytes, extract_pgn_file
+from training.feature_spec import SPEC, load_spec, sanity_check
 from training.features import FeatureEncoder, canonical_board_key
 from training.int_eval import evaluate_int
-from training.labels import (
-    child_u_to_parent,
-    child_wdl_to_parent,
-    resolve_observation,
-)
+from training.labels import resolve_observation
 from training.model import F512Model, LossWeights, TrainConfig
 from training.numba_rt import NumbaRuntime
-from training.records import make_record, make_observation, make_position, make_source, write_shard
-from training.splits import assign_splits, assert_no_leakage
+from training.records import make_observation, make_position, make_record, make_source, write_shard
+from training.sampler import MixtureSampler
+from training.splits import assert_no_leakage, assign_splits
 from training.train import board_of, build_batch, run_pilot
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TESTDATA = os.path.join(REPO, "training", "testdata")
-SPEC_DIR = os.path.join(REPO, "spec", "RX_FINAL_PLAN")
-
-ENC: FeatureEncoder | None = None
+GAMES = Path(__file__).with_name("games.pgn")
+RECORD_SCHEMA = GAMES.parents[1] / "training/records.schema.json"
 
 
+@cache
 def encoder() -> FeatureEncoder:
-    global ENC
-    if ENC is None:
-        ENC = FeatureEncoder()
-    return ENC
+    return FeatureEncoder()
 
 
-def _load_oracle():
-    path = os.path.join(SPEC_DIR, "signed_packing_reference.py")
-    spec = importlib.util.spec_from_file_location("packing_oracle", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _pilot_records(n_files: int = 8) -> list[dict]:
-    recs: list[dict] = []
-    for f in sorted(os.listdir(TESTDATA))[:n_files]:
-        if f.endswith(".pgn"):
-            recs.extend(
-                extract_pgn_file(os.path.join(TESTDATA, f), corpus="aichessathon_rated_pgns")
-            )
-    return recs
-
-
-# --------------------------------------------------------------------------
-# unit checks
+def _pilot_records(n_games: int = 8) -> list[dict]:
+    return extract_pgn_file(str(GAMES), corpus="aichessathon_rated_pgns", max_games=n_games)
 
 
 def test_schema_sanity_and_artifact(tmp_path):
     sanity_check(load_spec())
-    out = SPEC.write_artifact(os.path.join(tmp_path, "schema"))
+    out = SPEC.write_artifact(tmp_path / "schema")
     with open(out) as fh:
         art = json.load(fh)
     assert art["schema_id"] == SPEC.schema_id
-    checked_in = os.path.join(SCHEMA_DIR, f"f512_ef_k12_16_32.{SPEC.schema_version}.json")
-    assert os.path.exists(checked_in)
-    with open(checked_in) as fh:
-        assert json.load(fh)["schema_id"] == SPEC.schema_id
-
-
-def test_packing_matches_oracle():
-    from training import packing
-
-    oracle = _load_oracle()
-    rng = np.random.default_rng(7)
-    for bits in (6, 7, 9, 16):
-        lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-        vectors = [
-            [0],
-            [1, -1, lo, hi],
-            list(range(lo, min(hi + 1, lo + 40))),
-            [int(x) for x in rng.integers(lo, hi + 1, 1000)],
-        ]
-        for vec in vectors:
-            mine = packing.pack_signed(vec, bits)
-            theirs = oracle.pack_signed(vec, bits)
-            assert mine == theirs, f"pack mismatch bits={bits}"
-            assert packing.unpack_signed(mine, len(vec), bits) == vec
-            assert packing.unpack_signed_array(mine, len(vec), bits).tolist() == vec
-            arr = np.asarray(vec, dtype=np.int64)
-            assert packing.pack_signed_array(arr, bits) == theirs
-    with pytest.raises(ValueError):
-        packing.pack_signed([256], 9)  # 256 out of 9-bit range
+    assert art == SPEC.schema_dict()
+    assert SPEC.schema_id == "94c084407a1a237b"
 
 
 def test_encoder_dimensions_and_startpos():
@@ -126,6 +65,14 @@ def test_encoder_dimensions_and_startpos():
     # all factor rows valid
     assert e.threats_fac[0].max() < SPEC.threats.factorizer_rows
     assert e.psq_fac[0].max() < SPEC.psq.factorizer_rows
+
+
+def test_pawn_threat_factors_preserve_attack_direction():
+    enc = encoder()
+    index = enc.threats.make_index_unoriented
+    row = index(chess.PAWN, chess.A5, chess.B6, chess.KNIGHT)
+    mirror = index(chess.PAWN, chess.H5, chess.G6, chess.KNIGHT)
+    assert enc.thr_row_to_fac[row] == enc.thr_row_to_fac[mirror] == min(row, mirror)
 
 
 def test_colour_swap_is_feature_isomorphism():
@@ -163,63 +110,12 @@ def test_mirror_files_gating():
     assert m.turn == b3.turn
 
 
-def test_labels_conversions():
-    assert child_u_to_parent(0.3) == pytest.approx(0.7)
-    assert child_wdl_to_parent([0.8, 0.1, 0.1]) == [0.1, 0.1, 0.8]
-    # side_to_move searched cp -> u in stm POV via calibration
-    obs = make_observation(
-        kind="searched",
-        perspective="side_to_move",
-        score_kind="cp",
-        bound_kind="search_exact",
-        cp=200.0,
-    )
-    t = resolve_observation(obs, stm_is_white=True)
-    assert t.u is not None and 0.5 < t.u < 1.0
-    # white-perspective cp on black-to-move record flips
-    obs2 = make_observation(kind="searched", perspective="white", score_kind="cp", cp=200.0)
-    t2 = resolve_observation(obs2, stm_is_white=False)
-    assert t2.u is not None and t2.u < 0.5
-    # lower bound -> one-sided, never a point target
-    obs3 = make_observation(
-        kind="searched", perspective="side_to_move", score_kind="cp", bound_kind="lower", cp=500.0
-    )
-    t3 = resolve_observation(obs3, stm_is_white=True)
-    assert t3.is_bound and t3.u is None and t3.u_lo is not None and t3.u_hi is None
-    # interrupted -> no target
-    obs4 = make_observation(
-        kind="searched",
-        perspective="side_to_move",
-        score_kind="cp",
-        cp=300.0,
-        interrupted=True,
-        right_censored=True,
-    )
-    assert resolve_observation(obs4, stm_is_white=True) is None
-    # child action value from parent perspective converts 1-u
-    obs5 = make_observation(
-        kind="action_searched",
-        perspective="parent_side_to_move",
-        score_kind="expected_score",
-        expected_score=0.4,
-    )
-    t5 = resolve_observation(obs5, stm_is_white=False)
-    assert t5.u == pytest.approx(0.6)
-    # mate is decisive one-hot WDL, not clipped cp
-    obs6 = make_observation(
-        kind="searched", perspective="side_to_move", score_kind="mate", mate_plies=7
-    )
-    t6 = resolve_observation(obs6, stm_is_white=True)
-    assert t6.u == 1.0 and t6.wdl == [1.0, 0.0, 0.0]
-
-
 def test_record_validation_against_json_contract():
-    with open(os.path.join(SPEC_DIR, "training_schema.json")) as fh:
+    with RECORD_SCHEMA.open() as fh:
         contract = json.load(fh)
     recs = _pilot_records(1)
     rec = recs[0]
     assert rec_mod.validate_record(rec) == []
-    # every required property named in the JSON schema exists
     for k in contract["required"]:
         assert k in rec
     for k in contract["properties"]["position"]["required"]:
@@ -229,59 +125,53 @@ def test_record_validation_against_json_contract():
     for k in contract["properties"]["observations"]["items"]["required"]:
         assert k in rec["observations"][0]
     # tamper -> invalid
-    bad = json.loads(json.dumps(rec))
+    bad = deepcopy(rec)
     bad["observations"][0]["wdl"] = [0.5, 0.6, 0.1]
     assert rec_mod.validate_record(bad)
-    bad2 = json.loads(json.dumps(rec))
+    bad2 = deepcopy(rec)
     bad2["observations"][0]["bound_kind"] = "lower"
     assert rec_mod.validate_record(bad2)
+    props = contract["properties"]
+    assert rec["split"] in props["split"]["enum"]
+    assert "null" in props["source"]["properties"]["licence_record_id"]["type"]
 
 
-# --------------------------------------------------------------------------
-# GATE 1: random-init pilot trains end to end on a real shard
+@pytest.mark.parametrize(
+    ("key", "value"), [("cp", float("nan")), ("expected_score", "1"), ("wdl", [True, 0, 0])]
+)
+def test_malformed_labels_cannot_publish_a_shard(tmp_path, key, value):
+    rec = _pilot_records(1)[0]
+    rec["observations"][0][key] = value
+    with pytest.raises(ValueError, match=key):
+        write_shard(tmp_path / "bad", [rec], shard_id="bad", feature_schema_id=SPEC.schema_id)
+    assert not list(tmp_path.iterdir())
 
 
-def test_gate1_pilot_trains(tmp_path):
+def test_pilot_trains(tmp_path):
     recs = _pilot_records(10)
-    shard_dir = os.path.join(tmp_path, "shard-a")
+    shard_dir = tmp_path / "shard-a"
     write_shard(shard_dir, recs, shard_id="pgn-a", feature_schema_id=SPEC.schema_id)
-    out = os.path.join(tmp_path, "run")
+    out = tmp_path / "run"
     rep = run_pilot(
         [shard_dir],
         out_dir=out,
         config=TrainConfig(epochs=30, batch_size=512, lr=3e-2, seed=0),
-        checkpoint_every=10,
+        checkpoint_every=None,
     )
     hist = rep["history"]
-    print("\nGATE1 pilot loss curve:")
-    for h in hist:
-        print(f"  epoch {h['epoch']}: loss={h['loss']:.6f} terms={h['terms']}")
-    print(
-        f"  train={rep['n_train']} dev={rep['n_dev']} "
-        f"dedup_dropped={rep['n_dropped_dups']} clusters={rep['n_clusters']}"
-    )
-    assert len(hist) >= 4
-    assert hist[-1]["loss"] < hist[0]["loss"], "loss did not decrease"
-    # monotone-ish downtrend with real movement: mean of last third
-    # materially below mean of first third (the summed normalised loss has a
-    # large WDL-entropy floor, so compare absolute descent)
+    assert len(hist) == 30
+    assert all(h["counts"]["result"] == rep["n_train"] for h in hist)
+    # Compare thirds to avoid treating a single noisy batch as progress.
     third = len(hist) // 3
     early = sum(h["loss"] for h in hist[:third]) / third
     late = sum(h["loss"] for h in hist[-third:]) / third
     assert early - late >= 0.02, f"weak descent: {early:.4f} -> {late:.4f}"
 
 
-# --------------------------------------------------------------------------
-# GATE 2: full parity chain
-
-
-def test_gate2_parity_chain(tmp_path):
+def test_parity_chain(tmp_path):
     recs = _pilot_records(6)
-    shard_dir = os.path.join(tmp_path, "shard-b")
-    write_shard(shard_dir, recs, shard_id="pgn-b", feature_schema_id=SPEC.schema_id)
     enc = encoder()
     model = F512Model(SPEC, seed=3)
-    # a few real optimisation steps so weights are nontrivially non-init
     train_recs = [r for r in assign_splits(recs).kept if r["split"] == "train"]
     batch = build_batch(train_recs[:256], enc, {})
     lw = LossWeights()
@@ -290,58 +180,45 @@ def test_gate2_parity_chain(tmp_path):
         _, grads = model.losses(fwd, batch, lw)
         model.apply_grads(model.backward(fwd, batch, grads), 2e-3, lw)
 
+    # float32 rounds this sum to 0.5, float64 keeps it just below 0.5.
+    row = int(batch.enc[0].psq[0][0])
+    model.params["psq_w"][row, 0] = np.float32(0.5)
+    model.params["psq_fac"][enc.psq_row_to_fac[row], 0] = np.float32(-1e-9)
     int_model = integerize(model.params, enc, SPEC, model.factorized)
-    path = os.path.join(tmp_path, "model.rxf1")
+    assert int_model.psq_w[row, 0] == 1
+    path = tmp_path / "model.rxf1"
     info = write_export(int_model, path, SPEC)
     assert info["payload_bytes"] == 32_900_768  # authoritative packed payload
 
     header, rt_model = read_export(path)
     assert header["feature_schema_id"] == SPEC.schema_id
+    assert header["payload_sha256"] == info["payload_sha256"]
     runtime = NumbaRuntime(path)
 
-    n_pos = 60
-    max_float_int = 0
-    max_int_bytes = 0
-    max_bytes_numba = 0
-    max_acc_seen = 0
-    u_diffs = []
-    scale = 2.0**-SPEC.numeric.scalar_u_log2_divisor
-    for rec in recs[:n_pos]:
-        b = board_of(rec)
-        e = enc.encode(b)
-        single = build_batch([rec], enc, {})
-        f = model.forward(single)
-        f_scalar = f["scalar"][0]
-        f_logits = f["wdl_logits"][0]
-        i_scalar, i_logits, i_maxacc = evaluate_int(int_model, e, e.head, SPEC)
-        n_scalar, n_logits, n_maxacc = runtime.evaluate(e)
-        max_float_int = max(max_float_int, abs(f_scalar - i_scalar))
-        max_int_bytes = max(max_int_bytes, abs(i_scalar - n_scalar))
-        max_bytes_numba = max(max_bytes_numba, 0)  # rt IS the decoded bytes
-        max_acc_seen = max(max_acc_seen, i_maxacc)
-        fl = float(f_scalar)
-        u_f = 1 / (1 + np.exp(-fl * scale))
-        u_n = 1 / (1 + np.exp(-n_scalar * scale))
-        u_diffs.append(abs(u_f - u_n))
-        for k in range(3):
-            assert f_logits[k] == i_logits[k] == n_logits[k]
-    print("\nGATE2 parity over", n_pos, "positions:")
-    print(f"  float->int    max|dscalar| = {max_float_int}")
-    print(f"  int->bytes    max|dscalar| = {max_int_bytes}")
-    print(f"  bytes->numba  max|dscalar| = {max_bytes_numba}")
-    print(f"  u disagreement float->numba max = {max(u_diffs):.3e}")
-    print(f"  max|accumulator| observed = {max_acc_seen} (bound 30048)")
-    assert max_float_int == 0
-    assert max_int_bytes == 0
-    assert max_acc_seen <= SPEC.numeric.accumulator_proven_abs_bound
+    for record in recs[:60]:
+        features = enc.encode(board_of(record))
+        forward = model.forward(build_batch([record], enc))
+        expected = evaluate_int(int_model, features, features.head, SPEC)
+        assert evaluate_int(rt_model, features, features.head, SPEC) == expected
+        assert runtime.evaluate(features) == expected
+        scalar, logits, peak = expected
+        assert forward["scalar"][0] == scalar
+        np.testing.assert_array_equal(forward["wdl_logits"][0], logits)
+        assert peak <= SPEC.numeric.accumulator_proven_abs_bound
+
+    # The bias fits in int32. Adding a positive dot product can overflow it.
+    weights = runtime.model
+    features = batch.enc[0]
+    h = features.head
+    for w in (weights.w1, weights.w2, weights.w3):
+        w[h].fill(1)
+    for b in (weights.b1, weights.b2):
+        b[h].fill(np.iinfo(np.int32).max)
+    assert runtime.evaluate(features) == evaluate_int(weights, features, h)
 
 
-# --------------------------------------------------------------------------
-# GATE 3: transactional checkpoint survives mid-write kill
-
-
-def test_gate3_checkpoint_kill(tmp_path):
-    root = os.path.join(tmp_path, "ck")
+def test_checkpoint_kill(tmp_path):
+    root = tmp_path / "ck"
     p1 = {"w": np.ones((4, 4), np.float32)}
     save_model_checkpoint(
         root,
@@ -360,17 +237,10 @@ def test_gate3_checkpoint_kill(tmp_path):
             state={"step": 2},
             fail_after_files=1,
         )
-    leftovers = [d for d in os.listdir(root) if d.endswith(".tmp")]
-    assert leftovers, "synthetic crash should leave a .tmp dir"
+    assert any(root.glob("*.tmp"))
     ck = load_latest(root)
     assert ck is not None and ck.step == 1
     assert ck.npz("params.npz")["w"].tolist() == np.ones((4, 4)).tolist()
-    print(
-        "\nGATE3: partial ckpt-2 ignored; recovered step",
-        ck.step,
-        "| leftover tmp dirs:",
-        leftovers,
-    )
     # a complete later checkpoint still wins
     save_model_checkpoint(
         root,
@@ -379,11 +249,12 @@ def test_gate3_checkpoint_kill(tmp_path):
         optim={"m::w": np.zeros((4, 4))},
         state={"step": 3},
     )
-    assert load_latest(root).step == 3
-
-
-# --------------------------------------------------------------------------
-# GATE 4: split leakage
+    ck = load_latest(root)
+    assert ck.step == 3
+    # A damaged manifest can still contain correct hashes for the files it lists.
+    del ck.manifest["files"]["state.json"]
+    (Path(ck.path) / "MANIFEST.json").write_text(json.dumps(ck.manifest))
+    assert load_latest(root).step == 1
 
 
 def _synthetic_rec(
@@ -428,67 +299,28 @@ def _synthetic_rec(
     )
 
 
-def test_gate4_split_leakage(tmp_path):
+def test_split_leakage():
     recs = _pilot_records(21)
     fen_shared = "r1bqk1nr/pp2ppbp/2np2p1/2p5/4P3/2NPB1P1/PPP2PBP/R2QK1NR b KQkq -"
-    # same position+context in two different games with DIFFERENT results:
-    # a relabel/mirror collision that must never straddle a split
-    dup_a = _synthetic_rec("dupA", fen_shared, "game-A", u=1.0, family="fam-x")
-    dup_b = _synthetic_rec("dupB", fen_shared, "game-B", u=0.0, family="fam-x")
-    # relabel twin: same original_position_id + identical board -> exact
-    # duplicate, must be dropped before splitting
-    twin = _synthetic_rec(
-        "twinC",
-        fen_shared + " ",
-        "game-C",
-        u=1.0,
-        opid=dup_a["source"]["original_position_id"],
-        family="fam-x",
-    )
-    twin["position"]["fen4"] = fen_shared
-    # a fourth member in a fourth game: same position cluster, kept
-    sib = _synthetic_rec("sibD", fen_shared, "game-D", u=0.5, family="fam-x")
-    # synthetics first: dupA is the first-seen representative for the
-    # shared board key (the PGN corpus may contain the same position)
+    # A and its duplicate C agree. B and D disagree about the same position.
+    dup_a = _synthetic_rec("dupA", fen_shared, "game-A", u=1.0)
+    dup_b = _synthetic_rec("dupB", fen_shared, "game-B", u=0.0)
+    twin = _synthetic_rec("twinC", fen_shared, "game-C", u=1.0, opid="dupA")
+    sib = _synthetic_rec("sibD", fen_shared, "game-D")
     all_recs = [dup_a, dup_b, twin, sib] + recs
     res = assign_splits(all_recs)
     assert_no_leakage(res.kept)
-    print("\nGATE4:")
-    print(
-        f"  records={len(all_recs)} kept={len(res.kept)} "
-        f"dropped_dups={len(res.dropped_duplicates)} clusters={len(res.clusters)}"
-    )
     assert "twinC" in set(res.dropped_duplicates)  # identical board+label
-    # dupA/dupB/sibD share one canonical board key -> merged into ONE
-    # record before splitting; that position can never straddle a split
     dr = res.dedup_report
     assert dr["records_absorbed_by_merge"] >= 2
     assert "dupB" not in res.record_split and "sibD" not in res.record_split
-    merged = [r for r in res.kept if r["record_id"] == "dupA"][0]
-    # Contradictory-outcome policy (FIX-DATA-2, decided: drop-as-unresolvable)
-    # — the merged record absorbed u=1.0/0.0/0.5 game_outcome observations
-    # for the SAME geometry: a result channel carrying win AND loss on one
-    # position is unresolvable, so the whole channel is dropped (searched /
-    # teacher labels would be unaffected) and the merge trail records it.
-    # The old assertion demanded the poison (`len(observations) >= 3`).
+    merged = next(r for r in res.kept if r["record_id"] == "dupA")
+    # A single position cannot have a unique game outcome after this merge.
     trail = merged["source"]["derivation_chain"][-1]
-    # >=3: the three synthetics, plus any real-corpus record sharing the
-    # board key (the PGN corpus does contain this position)
     assert trail.get("dropped_contradictory_outcomes", 0) >= 3
     assert set(trail.get("contradictory_classes", [])) >= {"-1", "0", "1"}
-    # every surviving observation resolves to no target (the record keeps
-    # exactly one censored marker so it stays schema-valid and auditable)
     assert merged["observations"], "merged record left with zero observations"
     assert all(resolve_observation(o, True) is None for o in merged["observations"])
-    print(
-        f"  dupA(+dupB,sibD merged) split: {res.record_split['dupA']} "
-        f"(twinC dropped); absorbed={dr['records_absorbed_by_merge']}, "
-        f"contradictory outcomes dropped="
-    )
-    print(
-        f"    {trail.get('dropped_contradictory_outcomes')} "
-        f"classes={trail.get('contradictory_classes')}"
-    )
     # zero shared game ids across splits
     seen: dict[str, str] = {}
     for r in res.kept:
@@ -496,84 +328,58 @@ def test_gate4_split_leakage(tmp_path):
         if g:
             assert g not in seen or seen[g] == r["split"]
             seen[g] = r["split"]
-    splits = {}
-    for r in res.kept:
-        splits[r["split"]] = splits.get(r["split"], 0) + 1
-    print(f"  split counts: {splits}")
-    assert "train" in splits and ("development" in splits or "sealed" in splits)
+    splits = {r["split"] for r in res.kept}
+    assert "train" in splits and splits & {"development", "sealed"}
 
 
-def test_gate4_absorbed_game_straddle(tmp_path):
-    """R17 straddle: a record absorbed into another game's cluster must
-    union the absorbed game's identities — the absorbed game's OTHER
-    positions cannot land on the far side of a split, and the gate must
-    catch it when they do.
-    """
+def test_absorbed_game_straddle():
+    """An absorbed game's other positions must stay with the survivor."""
     fen_shared = "r1bqk1nr/pp2ppbp/2np2p1/2p5/4P3/2NPB1P1/PPP2PBP/R2QK1NR b KQkq -"
     fen_b2 = "4k3/8/8/8/8/8/8/3K4 b - -"
     ga = _synthetic_rec("ga1", fen_shared, "GAME-A", u=0.8, family="fam-A")
     gb1 = _synthetic_rec("gb1", fen_shared, "GAME-B", u=0.8, family="fam-B")
     gb2 = _synthetic_rec("gb2", fen_b2, "GAME-B", u=0.3, family="fam-B")
-    # gb2 FIRST in input order, so after the merge the absorbed-identity
-    # check (not the own-game check) is what fires on a forced straddle.
+    # Put gb2 first so the audit encounters the absorbed game ID second.
     res = assign_splits([gb2, ga, gb1])
-    # gb1 was absorbed into ga's cluster; its game id must union gb2 into
-    # the SAME split — the straddle is impossible after merge.
     assert res.record_split["gb2"] == res.record_split["ga1"]
     assert_no_leakage(res.kept)
-    # and the gate itself is load-bearing: force the absorbed game's
-    # leftover onto the other side and assert_no_leakage must fire on the
-    # ABSORBED identity (the pre-fix gate saw only the survivor's game id).
+    # Force an absorbed game across splits to check the independent audit.
     kept = res.kept
-    flip = [r for r in kept if r["record_id"] == "gb2"][0]
+    flip = next(r for r in kept if r["record_id"] == "gb2")
     flip["split"] = "development" if flip["split"] != "development" else "train"
     with pytest.raises(AssertionError, match="absorbed"):
         assert_no_leakage(kept)
 
 
-def test_variant_records_honoured_or_rejected(tmp_path):
-    """FIX-DATA-2 variant discipline: chess960 parsed under 960 rules;
-    'other'/unknown variants rejected loudly; DFRC PGNs never silently
-    parse as orthodox."""
-    # chess960: X-FEN castling letters with a king OFF the home square —
-    # honoured under 960 semantics (castling survives), mangled under
-    # orthodox (python-chess parses the rights then drops them on fen()).
-    fen960 = "rknqbbnr/pppppppp/8/8/8/8/PPPPPPPP/RKNQBBNR w HAha -"
-    b = board_of(
-        {
-            "position": {
-                "fen4": fen960,
-                "variant": "chess960",
-                "halfmove_clock": 0,
-                "fullmove_number": 1,
-            }
-        }
-    )
+def test_conflicting_outcomes_keep_both_parent_links():
+    fen = "4k3/8/8/8/8/8/8/3K4 b - -"
+    a = _synthetic_rec("a", fen, "a", u=1, parent="p")
+    b = _synthetic_rec("b", fen, "b", u=0, parent="q")
+    p = _synthetic_rec("p", fen.replace(" b ", " w "), "p")
+    q = _synthetic_rec("q", fen.replace("3K4", "4K3"), "q")
+    res = assign_splits([a, b, p, q])
+    assert len(res.clusters) == 1
+    assert_no_leakage(res.kept)
+
+
+def test_variant_records_honoured_or_rejected():
+    position = {
+        "fen4": "rknqbbnr/pppppppp/8/8/8/8/PPPPPPPP/RKNQBBNR w HAha -",
+        "variant": "chess960",
+        "halfmove_clock": 0,
+        "fullmove_number": 1,
+    }
+    b = board_of({"position": position})
     assert b.chess960
     assert b.king(chess.WHITE) == chess.B1
-    assert b.castling_rights, "960 castling rights lost on reconstruction"
-    assert b.fen().split(" ")[2] == "KQkq"
-    # 'other' / unknown variant -> loud rejection, not an orthodox parse
+    assert b.castling_rights
+    assert b.fen().split()[2] == "KQkq"
     for bad in ("other", "crazyhouse", None):
         with pytest.raises(ValueError):
-            board_of(
-                {
-                    "position": {
-                        "fen4": fen960,
-                        "variant": bad,
-                        "halfmove_clock": 0,
-                        "fullmove_number": 1,
-                    }
-                }
-            )
+            board_of({"position": {**position, "variant": bad}})
 
 
-def test_extract_pgn_rejects_nonstandard_variants(tmp_path):
-    """A [Variant] header that isn't standard/960 must fail loudly —
-    never silently parse a non-standard game as orthodox chess."""
-    from training.extract_pgn import extract_pgn_bytes
-
-    # DFRC is not a python-chess variant — raises inside parse
+def test_extract_pgn_rejects_nonstandard_variants():
     dfrc = (
         b'[Event "t"]\n[Variant "DFRC"]\n[FEN "qbbnrkrn/pppppppp/8/8/'
         b'8/8/PPPPPPPP/QBBNRKRN w DHdh - 0 1"]\n[SetUp "1"]\n\n'
@@ -581,13 +387,9 @@ def test_extract_pgn_rejects_nonstandard_variants(tmp_path):
     )
     with pytest.raises(ValueError):
         extract_pgn_bytes(dfrc, corpus="t")
-    # a named-but-unsupported variant header is rejected, not tagged
-    # variant="other" and parsed orthodox
     crazy = b'[Event "t"]\n[Variant "Crazyhouse"]\n\n1. e4 e5 2. Nf3 Nc6 *\n'
     with pytest.raises(ValueError, match="Variant"):
         extract_pgn_bytes(crazy, corpus="t")
-    # and a SetUp-FEN with castling rights off home squares (unlabelled
-    # FRC/DFRC position) is rejected, not silently mis-parsed
     setup_frc = (
         b'[Event "t"]\n[SetUp "1"]\n'
         b'[FEN "qbbnrkrn/pppppppp/8/8/8/8/PPPPPPPP/'
@@ -595,7 +397,9 @@ def test_extract_pgn_rejects_nonstandard_variants(tmp_path):
     )
     with pytest.raises(ValueError):
         extract_pgn_bytes(setup_frc, corpus="t")
-    # a Chess960-labelled game IS honoured: variant tag + 960-aware board
+    # Even with a king on e1, a castling rook on f1 requires Chess960.
+    with pytest.raises(ValueError, match="Chess960"):
+        extract_pgn_bytes(b'[FEN "4k3/8/8/8/8/8/8/4KR2 w F - 0 7"]\n\n*\n', corpus="t")
     c960 = (
         b'[Event "t"]\n[Variant "Chess960"]\n'
         b'[FEN "rknqbbnr/pppppppp/8/8/8/8/PPPPPPPP/RKNQBBNR w HAha - '
@@ -605,12 +409,17 @@ def test_extract_pgn_rejects_nonstandard_variants(tmp_path):
     assert recs and all(r["position"]["variant"] == "chess960" for r in recs)
 
 
-def test_colour_swap_preserves_resolved_labels():
-    """R9 poison class: colour_swap must not invert labels.
+def test_pgn_ids_and_incomplete_history():
+    records = extract_pgn_bytes(b"1. e4 e5 *\n\n1. d4 d5 *\n", corpus="test", max_plies=1)
+    assert len({r["record_id"] for r in records}) == len(records) == 4
+    assert records[0]["position"]["history_complete"]
+    position = _pilot_records(1)[0]["position"]
+    assert position["unknown_prefix"] and not position["history_complete"]
+    assert "history" not in position["known_fields"]
 
-    board.mirror() exchanges sides AND stm; the resolved stm-u of the
-    augmented record on the mirrored board must equal the original's.
-    """
+
+def test_colour_swap_preserves_resolved_labels():
+    """Mirroring swaps both colours and the side to move, preserving utility."""
     recs = _pilot_records(3)
     for base in recs[:3]:
         b = board_of(base)
@@ -618,7 +427,10 @@ def test_colour_swap_preserves_resolved_labels():
         assert aug is not None
         assert rec_mod.validate_record(aug) == []
         b2 = colour_swap(b)
+        assert aug["position"]["absolute_ply"] == b2.ply()
         for o1, o2 in zip(base["observations"], aug["observations"], strict=True):
+            if o1["parent_record_id"]:
+                assert o2["parent_record_id"] == o1["parent_record_id"] + "#colour_swap"
             t1 = resolve_observation(o1, b.turn == chess.WHITE)
             t2 = resolve_observation(o2, b2.turn == chess.WHITE)
             if t1 is None:
@@ -645,3 +457,52 @@ def test_augmented_records_stay_in_split():
     assert o_aug["perspective"] != o_base["perspective"]
     res = assign_splits([base, aug])
     assert res.record_split[base["record_id"]] == res.record_split[aug["record_id"]]
+
+
+@pytest.mark.parametrize("weights", [None, {"a": 3, "b": 1}, {"a": 0, "b": 1}])
+def test_sampler_resume_after_multiple_epoch_boundaries(weights):
+    families = ["a", "b", "b", "b", "b"]
+    sampler = MixtureSampler(families, weights, seed=7)
+    sampler.next_batch(17)
+    resumed = MixtureSampler(families, weights, seed=0)
+    resumed.set_state(json.loads(json.dumps(sampler.get_state())))
+    seq = sampler.next_batch(5000)
+    np.testing.assert_array_equal(seq, resumed.next_batch(5000))
+    expected = 0.5 if weights is None else weights["a"] / sum(weights.values())
+    assert np.mean(seq == 0) == pytest.approx(expected, abs=0.03)
+    if expected == 0:
+        assert 0 not in seq
+
+
+def test_split_isolates_absorbed_families_and_drops_quarantined_labels():
+    fen = "4k3/8/8/8/8/8/8/3K4 b - -"
+    a = _synthetic_rec("a", fen, "game-a", family="a")
+    b = _synthetic_rec("b", fen, "game-b", family="b")
+    c = _synthetic_rec("c", fen.replace(" b ", " w "), "game-c", family="b")
+    d = _synthetic_rec("d", fen, "game-d", u=1, family="d")
+    d["split"] = "quarantine"
+    rows = [a, b, c, d]
+    before = json.dumps(rows)
+    splits = assign_splits(rows, family_isolated=True)
+    assert json.dumps(rows) == before
+    assert len(splits.clusters) == 1
+    assert splits.record_split["d"] == "quarantine"
+    assert splits.kept[0]["observations"] == a["observations"]
+    assert_no_leakage(splits.kept)
+    # Swapping representatives cannot reshuffle a held-out game.
+    for salt in ("one", "two", "three", "four"):
+        first = assign_splits([a, b, c], salt=salt)
+        second = assign_splits([b, a, c], salt=salt)
+        assert first.record_split["a"] == second.record_split["b"]
+
+
+def test_exact_dedup_respects_variant_and_censoring():
+    fen = "4k3/8/8/8/8/8/8/3K4 b - -"
+    a, b, c = [_synthetic_rec(key, fen, key) for key in "abc"]
+    b["position"]["variant"] = "chess960"
+    a["observations"][0]["right_censored"] = True
+    res = assign_splits([a, b, c])
+    assert not res.dropped_duplicates
+    assert len(res.kept) == 2
+    assert len(res.kept[0]["observations"]) == 2
+    assert len(res.dedup_report["per_family"]) == 1

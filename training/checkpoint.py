@@ -1,18 +1,7 @@
-"""Transactional checkpoints (spec 10.1).
+"""Commit model files by renaming a private directory after writing its manifest.
 
-Layout::
-
-    <ckpt_root>/ckpt-<step>-<uuid>.tmp/     # files land here first
-        params.npz        model params (float32)
-        optim.npz         AdamW m/v + step
-        state.json        rng, sampler, schemas, data manifest, revision
-        MANIFEST.json     sha256 + bytes of every file; written LAST
-    <ckpt_root>/ckpt-<step>-<uuid>/        # atomic rename on commit
-
-A checkpoint only becomes visible after MANIFEST.json verifies every listed
-file's sha256.  ``load_latest`` picks the highest-step *complete* checkpoint
-and ignores partial .tmp dirs or manifests that fail verification, so an
-interrupted job never replaces the last complete checkpoint.
+Interrupted writes leave a .tmp directory. Recovery skips it and checks the
+size and SHA-256 of every file in a completed checkpoint.
 """
 
 from __future__ import annotations
@@ -28,12 +17,18 @@ from dataclasses import dataclass
 import numpy as np
 
 
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+_MODEL_FILES = {"params.npz", "optim.npz", "state.json"}
+
+
+def _valid_files(files: dict) -> bool:
+    return (
+        isinstance(files, dict)
+        and _MODEL_FILES <= files.keys()
+        and all(
+            name and name == os.path.basename(name) and name not in (".", "..", "MANIFEST.json")
+            for name in files
+        )
+    )
 
 
 class CheckpointWriter:
@@ -48,27 +43,21 @@ class CheckpointWriter:
         files: dict[str, bytes],
         fail_after_files: int | None = None,
     ) -> str:
-        """Write a checkpoint transactionally.
-
-        ``fail_after_files`` exists ONLY for tests: it raises a synthetic
-        mid-write crash after N files are durably written, leaving a partial
-        .tmp directory behind.
-        """
+        """Pass fail_after_files to simulate an interrupted write in tests."""
+        if type(step) is not int or step < 0 or not _valid_files(files):
+            raise ValueError("invalid checkpoint step or model files")
         name = f"ckpt-{step:08d}-{uuid.uuid4().hex[:8]}"
         tmp = os.path.join(self.root, name + ".tmp")
         os.makedirs(tmp, exist_ok=False)
         manifest: dict[str, dict] = {}
-        written = 0
-        for fname, blob in files.items():
+        for written, (fname, blob) in enumerate(files.items(), start=1):
             p = os.path.join(tmp, fname)
             with open(p, "wb") as fh:
                 fh.write(blob)
                 fh.flush()
                 os.fsync(fh.fileno())
             manifest[fname] = {"sha256": hashlib.sha256(blob).hexdigest(), "bytes": len(blob)}
-            written += 1
             if fail_after_files is not None and written >= fail_after_files:
-                # synthetic crash: tmp dir left behind, no MANIFEST
                 raise RuntimeError(f"synthetic mid-write crash after {written} files")
         mpath = os.path.join(tmp, "MANIFEST.json")
         with open(mpath, "wb") as fh:
@@ -91,9 +80,9 @@ class Checkpoint:
     manifest: dict
 
     def read_file(self, name: str) -> bytes:
+        want = self.manifest["files"][name]
         with open(os.path.join(self.path, name), "rb") as fh:
             data = fh.read()
-        want = self.manifest["files"][name]
         if hashlib.sha256(data).hexdigest() != want["sha256"]:
             raise ValueError(f"checkpoint file {name} hash mismatch")
         return data
@@ -108,34 +97,34 @@ class Checkpoint:
 
 def _verify_dir(path: str) -> Checkpoint | None:
     mpath = os.path.join(path, "MANIFEST.json")
-    if not os.path.exists(mpath):
-        return None
     try:
         with open(mpath) as fh:
             manifest = json.load(fh)
-        for fname, meta in manifest["files"].items():
+        step, files = manifest["step"], manifest["files"]
+        if type(step) is not int or step < 0 or not _valid_files(files):
+            return None
+        for fname, meta in files.items():
             fp = os.path.join(path, fname)
-            if not os.path.exists(fp):
+            if os.path.islink(fp) or not os.path.isfile(fp) or os.path.getsize(fp) != meta["bytes"]:
                 return None
-            if os.path.getsize(fp) != meta["bytes"]:
-                return None
-            if _sha256_file(fp) != meta["sha256"]:
-                return None
-        return Checkpoint(step=manifest["step"], path=path, manifest=manifest)
-    except Exception:
+            with open(fp, "rb") as fh:
+                if hashlib.file_digest(fh, "sha256").hexdigest() != meta["sha256"]:
+                    return None
+        return Checkpoint(step=step, path=path, manifest=manifest)
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
 def load_latest(root: str) -> Checkpoint | None:
-    """Return the highest-step *verified complete* checkpoint, or None."""
+    """Return the highest verified step, or None."""
     if not os.path.isdir(root):
         return None
     best: Checkpoint | None = None
-    for entry in sorted(os.listdir(root)):
-        full = os.path.join(root, entry)
-        if not os.path.isdir(full) or entry.endswith(".tmp"):
+    for name in sorted(os.listdir(root)):
+        path = os.path.join(root, name)
+        if name.endswith(".tmp") or os.path.islink(path) or not os.path.isdir(path):
             continue
-        ck = _verify_dir(full)
+        ck = _verify_dir(path)
         if ck is not None and (best is None or ck.step > best.step):
             best = ck
     return best

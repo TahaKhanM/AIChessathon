@@ -1,28 +1,16 @@
-"""Typed sharded training records implementing the ``rx-final-1`` contract.
-
-The minimum contract is ``spec/RX_FINAL_PLAN/training_schema.json``; this
-module enforces the expressible parts (required fields, enums, ranges, WDL
-normalisation, score-kind/field coherence) plus the semantic rules listed
-under ``semantic_checks_not_expressible_here`` that can be checked locally.
-
-Shard layout (immutable once committed)::
-
-    <shard_dir>/records.jsonl        one JSON record per line
-    <shard_dir>/manifest.json        counts, hashes, schema ids, split stats
-
-Writes are transactional: payload lands in ``<shard>.tmp/`` and is renamed
-into place only after the manifest (with payload sha256) is written.
-"""
+"""Validate training records and publish immutable JSONL shards with checksums."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
-from collections.abc import Iterator
 
 RECORD_SCHEMA_VERSION = "rx-final-1"
 SHARD_FORMAT_VERSION = "rx-final-shard-1"
@@ -52,10 +40,6 @@ SPLITS = {"train", "development", "sealed", "quarantine"}
 VARIANTS = {"standard", "chess960", "other"}
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-# --------------------------------------------------------------------------
-# constructors
 
 
 def make_position(
@@ -179,91 +163,129 @@ def make_record(
     }
 
 
-# --------------------------------------------------------------------------
-# validation
+def _number(value: Any) -> bool:
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def validate_wdl(values: list[float]) -> None:
+    if not (
+        isinstance(values, list)
+        and len(values) == 3
+        and all(_number(v) and 0 <= v <= 1 for v in values)
+    ):
+        raise ValueError("wdl must be [W,D,L] probabilities in [0,1]")
+    if abs(sum(values) - 1.0) > 1e-6:
+        raise ValueError("wdl does not sum to 1")
 
 
 def validate_record(rec: dict) -> list[str]:
-    """Return a list of contract violations; empty means valid."""
+    """Return schema and label errors without mutating the record."""
+    if not isinstance(rec, dict):
+        return ["record must be an object"]
     errs: list[str] = []
-    for k in ("schema_version", "record_id", "position", "source", "observations"):
-        if k not in rec:
-            errs.append(f"missing top-level field {k}")
+    for key in ("schema_version", "record_id", "position", "source", "observations"):
+        if key not in rec:
+            errs.append(f"missing top-level field {key}")
     if errs:
         return errs
     if rec["schema_version"] != RECORD_SCHEMA_VERSION:
         errs.append(f"schema_version {rec['schema_version']!r} != {RECORD_SCHEMA_VERSION!r}")
     if not isinstance(rec["record_id"], str) or not rec["record_id"]:
         errs.append("record_id must be a nonempty string")
-    if rec.get("split") is not None and rec["split"] not in SPLITS:
-        errs.append(f"bad split {rec['split']!r}")
+    split = rec.get("split")
+    if split is not None and (not isinstance(split, str) or split not in SPLITS):
+        errs.append(f"bad split {split!r}")
+    if not isinstance(rec.get("legal_actions_enumerated", False), bool):
+        errs.append("legal_actions_enumerated must be boolean")
 
-    pos = rec["position"]
-    for k in (
-        "fen4",
-        "variant",
-        "halfmove_clock",
-        "fullmove_number",
-        "history_complete",
-        "unknown_prefix",
-    ):
-        if k not in pos:
-            errs.append(f"position missing {k}")
-    if pos.get("variant") not in VARIANTS:
+    pos, src = rec["position"], rec["source"]
+    if not isinstance(pos, dict) or not isinstance(src, dict):
+        return [*errs, "position and source must be objects"]
+    if not isinstance(pos.get("variant"), str) or pos["variant"] not in VARIANTS:
         errs.append(f"bad variant {pos.get('variant')!r}")
-    hmc, fmn = pos.get("halfmove_clock"), pos.get("fullmove_number")
-    if hmc is not None and not (isinstance(hmc, int) and hmc >= 0):
-        errs.append("halfmove_clock must be int >= 0 or null")
-    if fmn is not None and not (isinstance(fmn, int) and fmn >= 1):
-        errs.append("fullmove_number must be int >= 1 or null")
-    if len(str(pos.get("fen4", "")).split(" ")) != 4:
-        errs.append("fen4 must have exactly 4 fields (pieces side castling ep)")
+    for key in ("history_complete", "unknown_prefix"):
+        if not isinstance(pos.get(key), bool):
+            errs.append(f"position.{key} must be boolean")
+    for key, minimum in (("halfmove_clock", 0), ("fullmove_number", 1), ("absolute_ply", 0)):
+        value = pos.get(key)
+        if key not in pos and key != "absolute_ply":
+            errs.append(f"position missing {key}")
+        elif value is not None and (type(value) is not int or value < minimum):
+            errs.append(f"{key} must be int >= {minimum} or null")
+    fen = pos.get("fen4")
+    fields = fen.split(" ") if isinstance(fen, str) else []
+    if len(fields) != 4 or not all(fields) or fields[1] not in ("w", "b"):
+        errs.append("fen4 must have four fields (pieces side castling ep)")
 
-    src = rec["source"]
-    for k in (
-        "corpus",
-        "object_sha256",
-        "decoder_revision",
-        "lineage_family",
-        "original_position_id",
-    ):
-        if k not in src:
-            errs.append(f"source missing {k}")
-    if not _SHA256_RE.match(str(src.get("object_sha256", ""))):
+    for key in ("known_fields", "observed_reversible_history_keys"):
+        values = pos.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            errs.append(f"position.{key} must be an array of strings")
+    context = pos.get("chosen_relabel_context")
+    if context is not None and not isinstance(context, dict):
+        errs.append("position.chosen_relabel_context must be an object or null")
+
+    for key in ("corpus", "decoder_revision", "lineage_family", "original_position_id"):
+        if not isinstance(src.get(key), str):
+            errs.append(f"source.{key} must be a string")
+    for key in ("original_game_id", "split_group", "licence_record_id"):
+        if src.get(key) is not None and not isinstance(src[key], str):
+            errs.append(f"source.{key} must be a string or null")
+    digest = src.get("object_sha256")
+    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
         errs.append("source.object_sha256 must be 64 lowercase hex")
+    chain = src.get("derivation_chain", [])
+    if not isinstance(chain, list) or not all(isinstance(link, dict) for link in chain):
+        errs.append("source.derivation_chain must be an array of objects")
 
     obs = rec["observations"]
     if not isinstance(obs, list) or not obs:
-        errs.append("observations must be a nonempty array")
-        return errs
+        return [*errs, "observations must be a nonempty array"]
     for i, o in enumerate(obs):
         tag = f"observations[{i}]"
-        for k in ("kind", "perspective", "score_kind", "bound_kind", "context_known"):
-            if k not in o:
-                errs.append(f"{tag} missing {k}")
-        if o.get("kind") not in OBS_KINDS:
-            errs.append(f"{tag}.kind {o.get('kind')!r} not in enum")
-        if o.get("perspective") not in PERSPECTIVES:
-            errs.append(f"{tag}.perspective {o.get('perspective')!r} not in enum")
-        if o.get("score_kind") not in SCORE_KINDS:
-            errs.append(f"{tag}.score_kind {o.get('score_kind')!r} not in enum")
-        if o.get("bound_kind") not in BOUND_KINDS:
-            errs.append(f"{tag}.bound_kind {o.get('bound_kind')!r} not in enum")
+        if not isinstance(o, dict):
+            errs.append(f"{tag} must be an object")
+            continue
+        for key, options in (
+            ("kind", OBS_KINDS),
+            ("perspective", PERSPECTIVES),
+            ("score_kind", SCORE_KINDS),
+            ("bound_kind", BOUND_KINDS),
+        ):
+            if not isinstance(o.get(key), str) or o[key] not in options:
+                errs.append(f"{tag}.{key} {o.get(key)!r} not in enum")
+        for key in ("context_known", "interrupted", "right_censored"):
+            if (key in o or key == "context_known") and not isinstance(o.get(key), bool):
+                errs.append(f"{tag}.{key} must be boolean")
+        for key in ("nodes", "depth", "uncached_neural_evaluations", "mate_plies"):
+            v = o.get(key)
+            if v is not None and (type(v) is not int or (key != "mate_plies" and v < 0)):
+                errs.append(f"{tag}.{key} must be an integer in range")
+        for key in (
+            "calibration_id",
+            "teacher_id",
+            "parent_record_id",
+            "action_uci",
+            "termination",
+        ):
+            if o.get(key) is not None and not isinstance(o[key], str):
+                errs.append(f"{tag}.{key} must be a string or null")
+        if o.get("raw_payload") is not None and not isinstance(o["raw_payload"], (dict, str)):
+            errs.append(f"{tag}.raw_payload must be an object, string or null")
+        if o.get("cp") is not None and not _number(o["cp"]):
+            errs.append(f"{tag}.cp must be a finite number")
+        elapsed = o.get("elapsed_ms")
+        if elapsed is not None and (not _number(elapsed) or elapsed < 0):
+            errs.append(f"{tag}.elapsed_ms must be finite and nonnegative")
         w = o.get("wdl")
         if w is not None:
-            if not (
-                isinstance(w, list)
-                and len(w) == 3
-                and all(isinstance(x, (int, float)) and 0.0 <= x <= 1.0 for x in w)
-            ):
-                errs.append(f"{tag}.wdl must be [W,D,L] probabilities in [0,1]")
-            elif abs(sum(w) - 1.0) > 1e-6:
-                errs.append(f"{tag}.wdl does not sum to 1 ({sum(w)})")
+            try:
+                validate_wdl(w)
+            except ValueError as exc:
+                errs.append(f"{tag}.{exc}")
         es = o.get("expected_score")
-        if es is not None and not (0.0 <= es <= 1.0):
+        if es is not None and (not _number(es) or not 0 <= es <= 1):
             errs.append(f"{tag}.expected_score out of [0,1]")
-        # score-kind/field coherence: the declared kind must carry its payload
-        # (an interrupted/right-censored observation legitimately has none)
         censored = bool(o.get("interrupted") or o.get("right_censored"))
         sk = o.get("score_kind")
         if not censored:
@@ -275,7 +297,6 @@ def validate_record(rec: dict) -> list[str]:
                 errs.append(f"{tag}: score_kind=wdl but wdl is null")
             if sk in ("expected_score", "outcome") and es is None and w is None:
                 errs.append(f"{tag}: score_kind={sk} needs expected_score or wdl")
-        # bound kinds must not pose as point labels
         if o.get("bound_kind") in ("lower", "upper", "interval", "unknown") and sk in (
             "mate",
             "outcome",
@@ -284,10 +305,6 @@ def validate_record(rec: dict) -> list[str]:
         if o.get("interrupted") and not o.get("right_censored"):
             errs.append(f"{tag}: interrupted trials must be marked right_censored")
     return errs
-
-
-# --------------------------------------------------------------------------
-# shard IO
 
 
 def shard_manifest(
@@ -326,36 +343,35 @@ def shard_manifest(
 def write_shard(
     shard_dir: str, records: list[dict], *, shard_id: str, feature_schema_id: str
 ) -> dict:
-    """Write an immutable shard transactionally; returns the manifest."""
-    for r in records:
-        errs = validate_record(r)
-        if errs:
-            raise ValueError(f"record {r.get('record_id')}: {errs}")
-    tmp_dir = shard_dir + ".tmp"
-    os.makedirs(tmp_dir, exist_ok=True)
-    payload = b"".join(
-        (json.dumps(r, sort_keys=True, separators=(",", ":")) + "\n").encode() for r in records
-    )
-    digest = hashlib.sha256(payload).hexdigest()
-    payload_path = os.path.join(tmp_dir, "records.jsonl")
-    with open(payload_path, "wb") as fh:
-        fh.write(payload)
-        fh.flush()
-        os.fsync(fh.fileno())
-    manifest = shard_manifest(
-        shard_id=shard_id,
-        feature_schema_id=feature_schema_id,
-        payload_sha256=digest,
-        record_count=len(records),
-        records=records,
-    )
-    with open(os.path.join(tmp_dir, "manifest.json"), "wb") as fh:
-        fh.write(json.dumps(manifest, indent=2, sort_keys=True).encode() + b"\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    """Stream records to a private directory and publish only after validation."""
     if os.path.exists(shard_dir):
         raise FileExistsError(f"shard {shard_dir} already exists (shards are immutable)")
-    os.rename(tmp_dir, shard_dir)
+    parent = os.path.dirname(os.path.abspath(shard_dir))
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent, suffix=".tmp") as tmp_dir:
+        digest = hashlib.sha256()
+        with open(os.path.join(tmp_dir, "records.jsonl"), "wb") as fh:
+            for index, record in enumerate(records):
+                if errs := validate_record(record):
+                    raise ValueError(f"record {index}: {errs}")
+                line = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                data = (line + "\n").encode()
+                fh.write(data)
+                digest.update(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        manifest = shard_manifest(
+            shard_id=shard_id,
+            feature_schema_id=feature_schema_id,
+            payload_sha256=digest.hexdigest(),
+            record_count=len(records),
+            records=records,
+        )
+        with open(os.path.join(tmp_dir, "manifest.json"), "wb") as fh:
+            fh.write(json.dumps(manifest, indent=2, sort_keys=True).encode() + b"\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.rename(tmp_dir, shard_dir)
     return manifest
 
 
@@ -374,10 +390,8 @@ def load_shard(shard_dir: str, verify: bool = True) -> Shard:
     with open(os.path.join(shard_dir, "manifest.json")) as fh:
         manifest = json.load(fh)
     if verify:
-        h = hashlib.sha256()
         with open(os.path.join(shard_dir, "records.jsonl"), "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
+            h = hashlib.file_digest(fh, "sha256")
         if h.hexdigest() != manifest["payload_sha256"]:
             raise ValueError(f"shard {shard_dir} payload hash mismatch")
     return Shard(manifest=manifest, path=shard_dir)

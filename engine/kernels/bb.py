@@ -1,18 +1,30 @@
-"""Compiled board + movegen kernels (nopython).
-
-Transliterated operation-for-operation from ``engine/board.py`` and
-``engine/movegen.py`` — same emission order, same Zobrist updates, same
-pin/EP/castling semantics — so the compiled path is bit-identical to the
-pure-Python oracle.  All state lives in the flat arenas from
-``engine.kernels.layout``; functions take ``ctx`` (the 8-tuple) and index
-regions with the ``X_*``/``I_*``/``J_*`` constants.
-"""
+"""Bitboard operations and legal moves in the Python engine's search order."""
 
 from __future__ import annotations
 
 import numpy as np
 from numba import njit
 
+from engine.board import (
+    BISHOP,
+    BLACK,
+    EMPTY,
+    FLAG_CAPTURE,
+    FLAG_CASTLE,
+    FLAG_DOUBLE,
+    FLAG_EP,
+    FLAG_NORMAL,
+    FLAG_NULL,
+    FLAG_PROMO,
+    FLAG_PROMO_CAP,
+    KING,
+    KNIGHT,
+    PAWN,
+    QUEEN,
+    ROOK,
+    WHITE,
+    _CASTLE_ROOK,
+)
 from engine.kernels.layout import (
     A32,
     A8,
@@ -27,7 +39,9 @@ from engine.kernels.layout import (
     I_UN,
     J_EPKEY,
     J_KEY,
+    P_val_pawn,
     TABLES,
+    UNDO,
     U_CASTLE,
     U_EP,
     U_FULL,
@@ -45,21 +59,7 @@ from engine.kernels.layout import (
     X_U_MISC,
     X_U_MOVE,
 )
-
-PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING = 0, 1, 2, 3, 4, 5
-WP, WN, WB, WR, WQ, WK = 0, 1, 2, 3, 4, 5
-BP, BN, BB_, BR, BQ, BK = 6, 7, 8, 9, 10, 11
-WHITE, BLACK = 0, 1
-WKC, WQC, BKC, BQC = 1, 2, 4, 8
-FLAG_NORMAL = 0
-FLAG_CAPTURE = 1
-FLAG_DOUBLE = 2
-FLAG_EP = 3
-FLAG_CASTLE = 4
-FLAG_PROMO = 5
-FLAG_PROMO_CAP = 6
-FLAG_NULL = 7
-EMPTY = -1
+from engine.movegen import BISHOP_RAYS, ROOK_RAYS, _CASTLES
 
 U0 = np.uint64(0)
 U1 = np.uint64(1)
@@ -79,20 +79,14 @@ _Z_CASTLE = TABLES["Z_CASTLE"]
 _Z_EP = TABLES["Z_EP"]
 _Z_SIDE = TABLES["Z_SIDE"]
 _CCLEAR = TABLES["CASTLE_CLEAR"]
+_CASTLE_ROOK_BY_TO = np.zeros((64, 3), np.int64)
+for _to, _rook_move in _CASTLE_ROOK.items():
+    _CASTLE_ROOK_BY_TO[_to] = _rook_move
 _POP16 = TABLES["POP16"]
 _MSB8 = TABLES["MSB8"]
 
-# Full (occupancy-independent) ray sets — engine.search.ROOK_RAYS/BISHOP_RAYS.
-_ROOK_RAYS = np.zeros(64, np.uint64)
-_BISHOP_RAYS = np.zeros(64, np.uint64)
-for _sq in range(64):
-    _ROOK_RAYS[_sq] = _RPOS[_sq, 0] | _RPOS[_sq, 1] | _RNEG[_sq, 0] | _RNEG[_sq, 1]
-    _BISHOP_RAYS[_sq] = _BPOS[_sq, 0] | _BPOS[_sq, 1] | _BNEG[_sq, 0] | _BNEG[_sq, 1]
-
-
-# ---------------------------------------------------------------------------
-# bit helpers (int64 results — keeps int arithmetic uniform downstream)
-# ---------------------------------------------------------------------------
+_ROOK_RAYS = np.asarray(ROOK_RAYS, np.uint64)
+_BISHOP_RAYS = np.asarray(BISHOP_RAYS, np.uint64)
 
 
 @njit(cache=True)
@@ -162,11 +156,6 @@ def k_queen_attacks(sq, occ):
     return k_bishop_attacks(sq, occ) | k_rook_attacks(sq, occ)
 
 
-# ---------------------------------------------------------------------------
-# attack queries — mirror movegen.square_attacked / _pin_mask / _ep_legal
-# ---------------------------------------------------------------------------
-
-
 @njit(cache=True)
 def k_square_attacked(ctx, sq, by, occ):
     U = ctx[AU]
@@ -191,37 +180,7 @@ def k_in_check(ctx):
 
 @njit(cache=True)
 def k_pin_mask(ctx):
-    U = ctx[AU]
-    L = ctx[AI]
-    us = L[X_ST + I_SIDE]
-    them = us ^ 1
-    king = L[X_KING + us]
-    occ = U[X_OCC + 2]
-    us_occ = U[X_OCC + us]
-    pinned = U0
-    snipers = U[X_BB + them * 6 + ROOK] | U[X_BB + them * 6 + QUEEN]
-    while snipers:
-        s = k_lsb(snipers)
-        snipers &= snipers - U1
-        df = (s & 7) - (king & 7)
-        dr = (s >> 3) - (king >> 3)
-        if df != 0 and dr != 0:
-            continue
-        blockers = occ & _BETWEEN[king, s]
-        if blockers and k_pop64(blockers) == 1 and blockers & us_occ:
-            pinned |= blockers
-    snipers = U[X_BB + them * 6 + BISHOP] | U[X_BB + them * 6 + QUEEN]
-    while snipers:
-        s = k_lsb(snipers)
-        snipers &= snipers - U1
-        df = (s & 7) - (king & 7)
-        dr = (s >> 3) - (king >> 3)
-        if df == 0 or (df if df >= 0 else -df) != (dr if dr >= 0 else -dr):
-            continue
-        blockers = occ & _BETWEEN[king, s]
-        if blockers and k_pop64(blockers) == 1 and blockers & us_occ:
-            pinned |= blockers
-    return pinned
+    return k_absolute_pins(ctx, ctx[AI][X_ST + I_SIDE], ctx[AU][X_OCC + 2])
 
 
 @njit(cache=True)
@@ -274,11 +233,6 @@ def k_ep_zobrist(ctx):
     return U0
 
 
-# ---------------------------------------------------------------------------
-# piece place/remove on the kernel arenas
-# ---------------------------------------------------------------------------
-
-
 @njit(cache=True)
 def _k_place(ctx, sq, piece):
     U = ctx[AU]
@@ -299,18 +253,14 @@ def _k_remove(ctx, sq, piece):
     U[X_OCC + 2] &= M64 ^ bit
 
 
-# ---------------------------------------------------------------------------
-# make / unmake — mirrors Board.make / Board.unmake including the
-# ep-square Zobrist (which requires the legal-EP test each make).
-# ---------------------------------------------------------------------------
-
-
 @njit(cache=True)
 def k_make(ctx, move):
     U = ctx[AU]
     L = ctx[AI]
     N = ctx[A32]
     u = L[X_ST + I_UN]
+    if u >= UNDO:
+        raise RuntimeError("board undo stack is full")
     N[X_U_MOVE + u] = np.int32(move)
     um = u * 6 + X_U_MISC
     N[um + U_CASTLE] = np.int32(L[X_ST + I_CASTLE])
@@ -349,22 +299,10 @@ def k_make(ctx, move):
         _k_place(ctx, to, dest)
         key ^= _Z_PIECE[dest, to]
         if flag == FLAG_CASTLE:
-            if to == 6:
-                _k_remove(ctx, 7, WR)
-                _k_place(ctx, 5, WR)
-                key ^= _Z_PIECE[WR, 7] ^ _Z_PIECE[WR, 5]
-            elif to == 2:
-                _k_remove(ctx, 0, WR)
-                _k_place(ctx, 3, WR)
-                key ^= _Z_PIECE[WR, 0] ^ _Z_PIECE[WR, 3]
-            elif to == 62:
-                _k_remove(ctx, 63, BR)
-                _k_place(ctx, 61, BR)
-                key ^= _Z_PIECE[BR, 63] ^ _Z_PIECE[BR, 61]
-            else:
-                _k_remove(ctx, 56, BR)
-                _k_place(ctx, 59, BR)
-                key ^= _Z_PIECE[BR, 56] ^ _Z_PIECE[BR, 59]
+            rook, src, dst = _CASTLE_ROOK_BY_TO[to]
+            _k_remove(ctx, src, rook)
+            _k_place(ctx, dst, rook)
+            key ^= _Z_PIECE[rook, src] ^ _Z_PIECE[rook, dst]
         if piece % 6 == KING:
             L[X_KING + us] = to
         L[X_ST + I_CASTLE] = L[X_ST + I_CASTLE] & _CCLEAR[frm] & _CCLEAR[to]
@@ -392,6 +330,8 @@ def k_unmake(ctx):
     L = ctx[AI]
     N = ctx[A32]
     u = L[X_ST + I_UN] - 1
+    if u < 0:
+        raise RuntimeError("unmake on an empty board stack")
     L[X_ST + I_UN] = u
     move = np.int64(N[X_U_MOVE + u])
     frm = move & 63
@@ -423,18 +363,9 @@ def k_unmake(ctx):
     elif captured != 15:
         _k_place(ctx, to, captured)
     if flag == FLAG_CASTLE:
-        if to == 6:
-            _k_remove(ctx, 5, WR)
-            _k_place(ctx, 7, WR)
-        elif to == 2:
-            _k_remove(ctx, 3, WR)
-            _k_place(ctx, 0, WR)
-        elif to == 62:
-            _k_remove(ctx, 61, BR)
-            _k_place(ctx, 63, BR)
-        else:
-            _k_remove(ctx, 59, BR)
-            _k_place(ctx, 56, BR)
+        rook, src, dst = _CASTLE_ROOK_BY_TO[to]
+        _k_remove(ctx, dst, rook)
+        _k_place(ctx, src, rook)
 
 
 @njit(cache=True)
@@ -447,14 +378,9 @@ def k_unmake_null(ctx):
     k_unmake(ctx)
 
 
-# ---------------------------------------------------------------------------
-# move emission helpers (same order as movegen._gen_legal)
-# ---------------------------------------------------------------------------
-
-
 @njit(cache=True)
-def _emit_promos(buf, n, frm, to, piece, captured, flag_quiet, flag_cap):
-    flag = flag_cap if captured != 15 else flag_quiet
+def _emit_promos(buf, n, frm, to, piece, captured):
+    flag = FLAG_PROMO_CAP if captured != 15 else FLAG_PROMO
     for promo in (QUEEN, ROOK, BISHOP, KNIGHT):
         buf[n] = np.int32(
             frm | (to << 6) | (promo << 12) | (flag << 15) | (captured << 18) | (piece << 22)
@@ -478,16 +404,7 @@ def _emit_pawn_to(ctx, buf, n, dests, delta, cap, promo, king, pinned, target):
         if captured < 0:
             captured = np.int64(15)
         if promo:
-            n = _emit_promos(
-                buf,
-                n,
-                frm,
-                to,
-                pawn_piece,
-                captured,
-                FLAG_PROMO,
-                FLAG_PROMO_CAP,
-            )
+            n = _emit_promos(buf, n, frm, to, pawn_piece, captured)
         elif cap:
             buf[n] = np.int32(
                 frm | (to << 6) | (FLAG_CAPTURE << 15) | (captured << 18) | (pawn_piece << 22)
@@ -501,47 +418,22 @@ def _emit_pawn_to(ctx, buf, n, dests, delta, cap, promo, king, pinned, target):
 
 
 @njit(cache=True)
-def _emit_leaper(ctx, buf, n, pieces, attacks, ptype, target, king, pinned):
-    B = ctx[A8]
-    piece = ctx[AI][X_ST + I_SIDE] * 6 + ptype
-    b = pieces
-    while b:
-        frm = k_lsb(b)
-        b &= b - U1
-        dests = attacks[frm] & target
-        if pinned & (U1 << frm):
-            dests &= _LINE[king, frm]
-        while dests:
-            to = k_lsb(dests)
-            dests &= dests - U1
-            captured = np.int64(B[X_MB + to])
-            if captured < 0:
-                buf[n] = np.int32(
-                    frm | (to << 6) | (FLAG_NORMAL << 15) | (piece << 22) | (15 << 18)
-                )
-            else:
-                buf[n] = np.int32(
-                    frm | (to << 6) | (FLAG_CAPTURE << 15) | (piece << 22) | (captured << 18)
-                )
-            n += 1
-    return n
-
-
-@njit(cache=True)
-def _emit_slider(ctx, buf, n, pieces, bishop, ptype, target, king, pinned):
+def _emit_piece(ctx, buf, n, ptype, target, king, pinned):
     B = ctx[A8]
     occ = ctx[AU][X_OCC + 2]
     piece = ctx[AI][X_ST + I_SIDE] * 6 + ptype
-    b = pieces
+    b = ctx[AU][X_BB + piece]
     while b:
         frm = k_lsb(b)
         b &= b - U1
-        if ptype == QUEEN:
-            dests = k_queen_attacks(frm, occ) & target
-        elif bishop:
+        if ptype == KNIGHT:
+            dests = _KNIGHT_ATK[frm] & target
+        elif ptype == BISHOP:
             dests = k_bishop_attacks(frm, occ) & target
-        else:
+        elif ptype == ROOK:
             dests = k_rook_attacks(frm, occ) & target
+        else:
+            dests = k_queen_attacks(frm, occ) & target
         if pinned & (U1 << frm):
             dests &= _LINE[king, frm]
         while dests:
@@ -558,11 +450,6 @@ def _emit_slider(ctx, buf, n, pieces, bishop, ptype, target, king, pinned):
                 )
             n += 1
     return n
-
-
-# ---------------------------------------------------------------------------
-# legal move generation — mirrors movegen._gen_legal emission order exactly
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -618,22 +505,14 @@ def k_gen_legal(ctx, buf):
             left &= np.uint64(0xFFFFFFFFFFFFFF00)
             right &= np.uint64(0xFFFFFFFFFFFFFF00)
 
-        if us == WHITE:
-            n = _emit_pawn_to(ctx, buf, n, single, 8, False, False, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, double, 16, False, False, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, left, 7, True, False, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, right, 9, True, False, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, promo_push, 8, False, True, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, promo_left, 7, True, True, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, promo_right, 9, True, True, king, pinned, target)
-        else:
-            n = _emit_pawn_to(ctx, buf, n, single, -8, False, False, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, double, -16, False, False, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, left, -7, True, False, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, right, -9, True, False, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, promo_push, -8, False, True, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, promo_left, -7, True, True, king, pinned, target)
-            n = _emit_pawn_to(ctx, buf, n, promo_right, -9, True, True, king, pinned, target)
+        step = 1 if us == WHITE else -1
+        n = _emit_pawn_to(ctx, buf, n, single, step * 8, False, False, king, pinned, target)
+        n = _emit_pawn_to(ctx, buf, n, double, step * 16, False, False, king, pinned, target)
+        n = _emit_pawn_to(ctx, buf, n, left, step * 7, True, False, king, pinned, target)
+        n = _emit_pawn_to(ctx, buf, n, right, step * 9, True, False, king, pinned, target)
+        n = _emit_pawn_to(ctx, buf, n, promo_push, step * 8, False, True, king, pinned, target)
+        n = _emit_pawn_to(ctx, buf, n, promo_left, step * 7, True, True, king, pinned, target)
+        n = _emit_pawn_to(ctx, buf, n, promo_right, step * 9, True, True, king, pinned, target)
 
         ep = L[X_ST + I_EP]
         if ep >= 0:
@@ -660,69 +539,20 @@ def k_gen_legal(ctx, buf):
                     )
                     n += 1
 
-        n = _emit_leaper(
-            ctx, buf, n, U[X_BB + us * 6 + KNIGHT], _KNIGHT_ATK, KNIGHT, target, king, pinned
-        )
-        n = _emit_slider(ctx, buf, n, U[X_BB + us * 6 + BISHOP], True, BISHOP, target, king, pinned)
-        n = _emit_slider(ctx, buf, n, U[X_BB + us * 6 + ROOK], False, ROOK, target, king, pinned)
-        n = _emit_slider(ctx, buf, n, U[X_BB + us * 6 + QUEEN], False, QUEEN, target, king, pinned)
+        for ptype in (KNIGHT, BISHOP, ROOK, QUEEN):
+            n = _emit_piece(ctx, buf, n, ptype, target, king, pinned)
 
-        if ncheck == 0:
-            castle = L[X_ST + I_CASTLE]
-            if us == WHITE:
-                if (
-                    (castle & WKC)
-                    and not (occ & np.uint64(0x60))
-                    and not (
-                        k_square_attacked(ctx, 4, them, occ)
-                        or k_square_attacked(ctx, 5, them, occ)
-                        or k_square_attacked(ctx, 6, them, occ)
-                    )
-                ):
-                    buf[n] = np.int32(
-                        4 | (6 << 6) | (FLAG_CASTLE << 15) | ((us * 6 + KING) << 22) | (15 << 18)
-                    )
-                    n += 1
-                if (
-                    (castle & WQC)
-                    and not (occ & np.uint64(0x0E))
-                    and not (
-                        k_square_attacked(ctx, 4, them, occ)
-                        or k_square_attacked(ctx, 3, them, occ)
-                        or k_square_attacked(ctx, 2, them, occ)
-                    )
-                ):
-                    buf[n] = np.int32(
-                        4 | (2 << 6) | (FLAG_CASTLE << 15) | ((us * 6 + KING) << 22) | (15 << 18)
-                    )
-                    n += 1
-            else:
-                if (
-                    (castle & BKC)
-                    and not (occ & np.uint64(0x6000000000000000))
-                    and not (
-                        k_square_attacked(ctx, 60, them, occ)
-                        or k_square_attacked(ctx, 61, them, occ)
-                        or k_square_attacked(ctx, 62, them, occ)
-                    )
-                ):
-                    buf[n] = np.int32(
-                        60 | (62 << 6) | (FLAG_CASTLE << 15) | ((us * 6 + KING) << 22) | (15 << 18)
-                    )
-                    n += 1
-                if (
-                    (castle & BQC)
-                    and not (occ & np.uint64(0x0E00000000000000))
-                    and not (
-                        k_square_attacked(ctx, 60, them, occ)
-                        or k_square_attacked(ctx, 59, them, occ)
-                        or k_square_attacked(ctx, 58, them, occ)
-                    )
-                ):
-                    buf[n] = np.int32(
-                        60 | (58 << 6) | (FLAG_CASTLE << 15) | ((us * 6 + KING) << 22) | (15 << 18)
-                    )
-                    n += 1
+        castle = L[X_ST + I_CASTLE]
+        if ncheck == 0 and castle:
+            for right, clear, via, to in _CASTLES[us]:
+                if not (castle & right) or occ & np.uint64(clear):
+                    continue
+                if k_square_attacked(ctx, via, them, occ) or k_square_attacked(ctx, to, them, occ):
+                    continue
+                buf[n] = np.int32(
+                    king | (to << 6) | (FLAG_CASTLE << 15) | ((us * 6 + KING) << 22) | (15 << 18)
+                )
+                n += 1
 
     B = ctx[A8]
     occ_nk = occ ^ (U1 << king)
@@ -742,11 +572,6 @@ def k_gen_legal(ctx, buf):
             )
         n += 1
     return n
-
-
-# ---------------------------------------------------------------------------
-# misc position queries used by search
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -782,33 +607,23 @@ def k_absolute_pins(ctx, color, occ):
     return pinned
 
 
-# SEE value vectors live in the params arena (Searcher.pval / see_value):
-# pval by piece code = (v0..v4, 0, v0..v4, 0); see_value by type =
-# (v0..v4, val_king_see).
-PVAL_OFF = (37, 38, 39, 40, 41)  # P_ indices of val_pawn..val_queen
-KING_SEE_OFF = 42  # P_ index of val_king_see
-
-
 @njit(cache=True)
 def k_pval(ctx, code):
-    """pval[code] — piece-value by engine piece code (king code -> 0)."""
+    """The king has no material value outside exchange evaluation."""
     t = code % 6
     if t == KING:
         return np.int64(0)
-    return np.int64(ctx[A32][X_PARAMS + 37 + t])
+    return np.int64(ctx[A32][X_PARAMS + P_val_pawn + t])
 
 
 @njit(cache=True)
 def k_sval(ctx, ptype):
-    """see_value[ptype] — by piece type 0..5 (king -> val_king_see)."""
-    if ptype == KING:
-        return np.int64(ctx[A32][X_PARAMS + 42])
-    return np.int64(ctx[A32][X_PARAMS + 37 + ptype])
+    return np.int64(ctx[A32][X_PARAMS + P_val_pawn + ptype])
 
 
 @njit(cache=True)
 def k_see_ge(ctx, m, threshold):
-    """Mirror of search.see_ge — pin-aware static exchange >= threshold."""
+    """Check whether a pin-aware static exchange reaches the threshold."""
     frm = m & 63
     to = (m >> 6) & 63
     promo = (m >> 12) & 7
@@ -879,14 +694,18 @@ def k_see_ge(ctx, m, threshold):
 
 @njit(cache=True)
 def k_gives_check_fast(ctx, m):
-    """Mirror of search._gives_check_fast (direct + discovered check only)."""
+    """Detect direct and discovered checks before pruning."""
     frm = m & 63
     to = (m >> 6) & 63
     promo = (m >> 12) & 7
     flag = (m >> 15) & 7
     piece = (m >> 22) & 15
     if flag == FLAG_EP or flag == FLAG_CASTLE:
-        return False
+        # Both moves change occupancy on a third square.
+        k_make(ctx, m)
+        checked = k_in_check(ctx)
+        k_unmake(ctx)
+        return checked
     U = ctx[AU]
     L = ctx[AI]
     us = L[X_ST + I_SIDE]
@@ -927,7 +746,7 @@ def k_gives_check_fast(ctx, m):
 
 @njit(cache=True)
 def k_is_irreversible(ctx, m):
-    """Pre-move irreversibility test (mirror of state._irreversible)."""
+    """Test irreversibility before making the move."""
     if k_has_legal_ep(ctx):
         return np.int64(1)
     frm = m & 63

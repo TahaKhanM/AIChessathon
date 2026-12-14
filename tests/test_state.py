@@ -1,4 +1,4 @@
-"""W01 state: three identities, observed history, referee terminal order."""
+"""state: three identities, observed history, referee terminal order."""
 
 from __future__ import annotations
 
@@ -13,26 +13,11 @@ from engine.state import (
     ValueContext,
     referee_terminal,
 )
-
-START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-
-
-def _pc_referee(pc: chess.Board) -> tuple[str, str] | None:
-    finish = pc.outcome()
-    if finish is not None:
-        winner = "draw" if finish.winner is None else ("white" if finish.winner else "black")
-        return winner, finish.termination.name.lower()
-    if pc.is_repetition(3):
-        return "draw", "threefold_repetition"
-    if pc.is_fifty_moves():
-        return "draw", "fifty_moves"
-    if pc.ply() >= 600:
-        return "draw", "ply_cap"
-    return None
+from tests import reference_outcome
 
 
 def test_three_identities_are_distinct_objects() -> None:
-    state = GameState.from_fen(START_FEN, model_version=3, utility_version=7)
+    state = GameState.from_fen(chess.STARTING_FEN, model_version=3, utility_version=7)
     geo = state.geometric_identity()
     value = state.value_context()
     rep = state.repetition_context()
@@ -73,7 +58,7 @@ def test_starting_fen_counters_drive_absolute_ply() -> None:
 
 
 def test_unknown_prefix_and_observed_history_reconciliation() -> None:
-    state = GameState.from_fen(START_FEN)
+    state = GameState.from_fen(chess.STARTING_FEN)
     assert state.repetition_context().unknown_prefix is True
     state.apply_own_uci("e2e4")
     assert state.board.to_fen() == "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
@@ -90,7 +75,7 @@ def test_unknown_prefix_and_observed_history_reconciliation() -> None:
 
 
 def test_null_move_does_not_fabricate_threefold_or_consume_horizon() -> None:
-    state = GameState.from_fen(START_FEN)
+    state = GameState.from_fen(chess.STARTING_FEN)
     before = state.value_context()
     geo_before = state.geometric_identity()
     keys_before = list(state.repetition_context().known_reversible_keys)
@@ -104,9 +89,7 @@ def test_null_move_does_not_fabricate_threefold_or_consume_horizon() -> None:
 
 
 def test_null_moves_live_on_the_search_stack() -> None:
-    """make_null records on the search path so pop_search unwinds it:
-    the undo stack and _search_n can never desynchronize."""
-    state = GameState.from_fen(START_FEN)
+    state = GameState.from_fen(chess.STARTING_FEN)
     state.push_search_uci("e2e4")
     fen_after = state.board.to_fen()
     rep_after = state.repetition_context()
@@ -120,14 +103,14 @@ def test_null_moves_live_on_the_search_stack() -> None:
     assert state.repetition_context().search_path_len == rep_after.search_path_len
     state.pop_search()
     assert state.repetition_context().search_path_len == 0
-    assert state.board.to_fen() == START_FEN
+    assert state.board.to_fen() == chess.STARTING_FEN
     # an over-pop is a desync bug, not a silent drift
     with pytest.raises(RuntimeError):
         state.pop_search()
 
 
 def test_unmake_null_round_trips_through_pop_search() -> None:
-    state = GameState.from_fen(START_FEN)
+    state = GameState.from_fen(chess.STARTING_FEN)
     geo0 = state.geometric_identity()
     state.make_null()
     assert state.geometric_identity() != geo0
@@ -151,7 +134,7 @@ def test_checkmate_beats_ply_cap() -> None:
     assert pc2.outcome() is not None
     state = GameState.from_fen(capped)
     result, reason = referee_terminal(state)
-    assert (result, reason) == _pc_referee(pc2)
+    assert (result, reason) == reference_outcome(pc2)
     assert reason == "checkmate"
     assert result == "black"
 
@@ -165,23 +148,20 @@ def test_ordinary_outcome_before_fifty_and_ply_cap() -> None:
     assert pc.is_stalemate()
     state = GameState.from_fen(fen)
     result, reason = referee_terminal(state)
-    assert (result, reason) == _pc_referee(pc)
+    assert (result, reason) == reference_outcome(pc)
     assert reason == "stalemate"
 
 
 def test_threefold_then_fifty_then_ply_cap_order() -> None:
-    # Build a threefold by repeating a quiet manoeuvre; referee must report threefold
-    # (not fifty-move) while the halfmove clock is still below 100.
     pc = chess.Board()
-    for uci in ["b1c3", "b8c6", "c3b1", "c6b8", "b1c3", "b8c6", "c3b1", "c6b8"]:
+    state = GameState.from_fen(chess.STARTING_FEN)
+    for uci in ("b1c3", "b8c6", "c3b1", "c6b8") * 2:
         pc.push_uci(uci)
+        state.apply_own_uci(uci)
     assert pc.is_repetition(3)
     assert not pc.is_fifty_moves()
-    state = GameState.from_fen(START_FEN)
-    for uci in ["b1c3", "b8c6", "c3b1", "c6b8", "b1c3", "b8c6", "c3b1", "c6b8"]:
-        state.apply_own_uci(uci)
     got = referee_terminal(state)
-    assert got == _pc_referee(pc)
+    assert got == reference_outcome(pc)
     assert got == ("draw", "threefold_repetition")
 
     # Fifty-move with no repetition: K+R vs K, shuffled until halfmove >= 100.
@@ -194,7 +174,7 @@ def test_threefold_then_fifty_then_ply_cap_order() -> None:
     state = GameState.from_fen(fen)
     state.apply_own_uci("a1a2")
     got = referee_terminal(state)
-    assert got == _pc_referee(pc)
+    assert got == reference_outcome(pc)
     assert got == ("draw", "fifty_moves")
 
     # Ply cap with counters that skip mate/stalemate/fifty/threefold.
@@ -206,7 +186,7 @@ def test_threefold_then_fifty_then_ply_cap_order() -> None:
     assert not pc.is_fifty_moves()
     state = GameState.from_fen(fen)
     got = referee_terminal(state)
-    assert got == _pc_referee(pc)
+    assert got == reference_outcome(pc)
     assert got == ("draw", "ply_cap")
 
 
@@ -214,12 +194,12 @@ def test_insufficient_material_via_outcome() -> None:
     state = GameState.from_fen("8/8/8/8/8/8/8/4K2k w - - 0 1")
     pc = chess.Board("8/8/8/8/8/8/8/4K2k w - - 0 1")
     got = referee_terminal(state)
-    assert got == _pc_referee(pc)
+    assert got == reference_outcome(pc)
     assert got == ("draw", "insufficient_material")
 
 
 def test_search_path_repetition_is_separate_from_game_history() -> None:
-    state = GameState.from_fen(START_FEN)
+    state = GameState.from_fen(chess.STARTING_FEN)
     state.apply_own_uci("b1c3")
     root_rep = state.repetition_context()
     assert root_rep.search_path_len == 0
@@ -240,10 +220,10 @@ def test_search_path_repetition_is_separate_from_game_history() -> None:
 
 def test_referee_terminal_matches_python_chess_on_a_short_game() -> None:
     pc = chess.Board()
-    state = GameState.from_fen(START_FEN)
+    state = GameState.from_fen(chess.STARTING_FEN)
     for uci in ["f2f3", "e7e5", "g2g4", "d8h4"]:
         assert legal_uci(state.board)
         pc.push_uci(uci)
         state.apply_own_uci(uci)
-        assert referee_terminal(state) == _pc_referee(pc)
+        assert referee_terminal(state) == reference_outcome(pc)
     assert referee_terminal(state) == ("black", "checkmate")

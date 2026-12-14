@@ -1,12 +1,4 @@
-"""Compiled transposition table + ordering/correction history kernels.
-
-Bit-exact transliterations of ``engine/tt.py`` (packed 16-byte clustered
-entries, value-context and repetition-band score gating) and
-``engine/history.py`` (gravity updates, continuation/capture/pawn/threat
-ordering, correction history).  The TT data array is the SAME
-``TranspositionTable.clusters`` buffer the Python object owns; the history
-tables are flat regions of the i32 arena initialised from ``HistoryTables``.
-"""
+"""Shared transposition table and compiled move ordering and correction histories."""
 
 from __future__ import annotations
 
@@ -53,8 +45,11 @@ from engine.kernels.bb import (
     k_square_attacked,
 )
 from engine.tt import (
+    AGE_MASK,
     BOUND_EMPTY,
     BOUND_EXACT,
+    CLUSTER,
+    INF,
     HORIZON_BAND,
     HORIZON_SLACK,
     RULE50_CUTOFF_MAX,
@@ -67,15 +62,6 @@ from engine.history import (
     HISTORY_MAX,
     PAWN_HIST_SIZE,
 )
-
-CLUSTER = 4
-AGE_MASK = 63
-INF = 32000
-
-
-# ---------------------------------------------------------------------------
-# TT word packing — mirrors tt._pack / _unpack / _unpack_ctx bit-for-bit
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -111,7 +97,6 @@ def _rep_band(count):
 def _tt_pack(
     key, move16, score, raw_eval, depth, bound, age, halfmove, horizon, model, util, rep, unknown
 ):
-    """Return (w0, w1) exactly as tt._pack."""
     w0 = (key >> 32) & np.uint64(0xFFFFFFFF)
     w0 |= np.uint64(move16 & 0x7FFF) << np.uint64(32)
     w0 |= np.uint64(depth & 0xFF) << np.uint64(47)
@@ -133,7 +118,6 @@ def _tt_pack(
 
 @njit(cache=True)
 def _tt_unpack(w0, w1):
-    """(move16, score, raw_eval, depth, bound, age) — mirror of tt._unpack."""
     move16 = np.int64((w0 >> np.uint64(32)) & np.uint64(0x7FFF))
     depth = np.int64((w0 >> np.uint64(47)) & np.uint64(0xFF))
     bound = np.int64((w0 >> np.uint64(55)) & np.uint64(3))
@@ -149,7 +133,7 @@ def _tt_unpack(w0, w1):
 
 @njit(cache=True)
 def _score_cutoff_ok(half, horizon, rep, unknown, e_half, e_hband, e_depth, e_rep, e_unknown):
-    """Mirror of ValueContext.score_cutoff_ok (model/util already compared)."""
+    """Check draw context after the model and utility versions match."""
     if e_unknown != (1 if unknown else 0):
         return False
     if e_rep != _rep_band(rep):
@@ -164,19 +148,9 @@ def _score_cutoff_ok(half, horizon, rep, unknown, e_half, e_hband, e_depth, e_re
     return True
 
 
-# ---------------------------------------------------------------------------
-# probe / store — mirrors TranspositionTable.probe_into / store
-# ---------------------------------------------------------------------------
-
-
 @njit(cache=True)
 def k_tt_probe(ctx, key, ply, half, horizon, model, util, rep, unknown):
-    """Probe the shared cluster array.
-
-    Returns (hit, move16, score, raw_eval, depth, bound, cutoff_ok, eval_ok,
-    slot).  Mirrors probe_into with ctx always applied (the caller supplies
-    the live value context).
-    """
+    """Return separate permissions for reusing the score and raw evaluation."""
     tt = ctx[CTT].ravel()
     mask = ctx[AU][X_U64 + J_TTMASK]
     idx = key & mask
@@ -200,8 +174,9 @@ def k_tt_probe(ctx, key, ply, half, horizon, model, util, rep, unknown):
         e_util = np.int64((w1 >> np.uint64(52)) & np.uint64(0xF))
         e_rep = np.int64((w1 >> np.uint64(56)) & np.uint64(3))
         e_unk = np.int64((w1 >> np.uint64(58)) & np.uint64(1))
+        eval_ok = e_model == (model & 0xFF) and e_util == (util & 0xF)
         cutoff_ok = False
-        if e_model == (model & 0xFF) and e_util == (util & 0xF):
+        if eval_ok:
             cutoff_ok = _score_cutoff_ok(
                 half,
                 horizon,
@@ -213,7 +188,6 @@ def k_tt_probe(ctx, key, ply, half, horizon, model, util, rep, unknown):
                 e_rep,
                 e_unk,
             )
-        eval_ok = e_model == (model & 0xFF) and e_util == (util & 0xF)
         slot_id = np.int64(idx) * CLUSTER + slot
         return (True, move16, score, raw_eval, depth, bound, cutoff_ok, eval_ok, slot_id)
     return (
@@ -233,7 +207,7 @@ def k_tt_probe(ctx, key, ply, half, horizon, model, util, rep, unknown):
 def k_tt_store(
     ctx, key, move16, score, raw_eval, depth, bound, half, horizon, model, util, rep, unknown, ply
 ):
-    """Mirror of TranspositionTable.store (payload-before-meta)."""
+    """Write the payload before publishing the new key and metadata."""
     tt = ctx[CTT].ravel()
     L = ctx[AI]
     score = _score_to_tt(score, ply)
@@ -245,8 +219,7 @@ def k_tt_store(
         raw_eval = np.int64(32767)
     elif raw_eval < -32768:
         raw_eval = np.int64(-32768)
-    if depth < 0:
-        depth = np.int64(0)
+    depth = min(np.int64(255), max(np.int64(0), depth))
     mask = ctx[AU][X_U64 + J_TTMASK]
     idx = key & mask
     tag = (key >> np.uint64(32)) & np.uint64(0xFFFFFFFF)
@@ -266,9 +239,7 @@ def k_tt_store(
             omove, _s, _e, odepth, obound, oage = _tt_unpack(w0, w1)
             if move16 == 0:
                 move16 = omove
-            # Same-key policy (mirror of TranspositionTable.store):
-            # worth = depth (+2 EXACT) - 4 plies per generation of age;
-            # replace on a strict win, or on a tie when not shallower.
+            # Exact scores earn two plies. Age costs four plies per search.
             q_new = depth + (np.int64(2) if bound == BOUND_EXACT else np.int64(0))
             q_old = (
                 odepth
@@ -293,11 +264,6 @@ def k_tt_store(
     L[X_ST + I_WRITES] += 1
 
 
-# ---------------------------------------------------------------------------
-# ordering + correction histories — mirrors history.HistoryTables
-# ---------------------------------------------------------------------------
-
-
 @njit(cache=True)
 def k_hist_update(value, bonus):
     v = value + bonus - value * (bonus if bonus >= 0 else -bonus) // HISTORY_MAX
@@ -310,7 +276,6 @@ def k_hist_update(value, bonus):
 
 @njit(cache=True)
 def k_stat_bonus(ctx, depth):
-    """history.stat_bonus with the params-vector coefficients."""
     N = ctx[A32]
     b = (
         np.int64(N[X_PARAMS + P_hist_bonus_quad]) * depth * depth
@@ -323,7 +288,6 @@ def k_stat_bonus(ctx, depth):
 
 @njit(cache=True)
 def k_quiet_score(ctx, frm, to, piece, p1, t1, p2, t2):
-    """Composite quiet ordering — mirror of HistoryTables.quiet_score."""
     N = ctx[A32]
     L = ctx[AI]
     stm = L[X_ST + I_SIDE]
@@ -362,7 +326,7 @@ def k_counter_move(ctx, p1, t1):
 
 @njit(cache=True)
 def k_update_quiets(ctx, best, quiets_off, n_quiets, depth, p1, t1, p2, t2):
-    """+bonus to the cutoff quiet, -bonus to the others (mirror)."""
+    """Reward the cutoff move and penalize earlier quiet moves."""
     N = ctx[A32]
     L = ctx[AI]
     stm = L[X_ST + I_SIDE]
@@ -406,7 +370,7 @@ def k_update_capture(ctx, piece, to, victim, depth):
 
 @njit(cache=True)
 def k_correction_cp(ctx, stm):
-    """Centipawn correction to add to RAW static eval — mirror."""
+    """Return the learned correction to the raw evaluation in centipawns."""
     N = ctx[A32]
     c = X_CORR
     pw_w = np.int64(N[X_PARAMS + P_corr_pawn_w])

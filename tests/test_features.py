@@ -1,4 +1,4 @@
-"""W02 canonical feature schema: row counts, pinned FullThreats parity,
+"""feature schema: row counts, pinned FullThreats parity,
 compact pawn-pair map, early-fused accumulator and integer contract."""
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from engine.board import (
 )
 from engine.movegen import generate_legal
 
-ARCH_PATH = Path(__file__).resolve().parents[1] / "spec" / "RX_FINAL_PLAN" / "architecture.json"
+ARCH_PATH = Path(__file__).resolve().parents[1] / "training" / "architecture.json"
 ARCH = json.loads(ARCH_PATH.read_text())
 SPEC = ARCH["features"]
 
@@ -48,7 +48,7 @@ def _random_boards(n: int, seed: int = 20260911) -> list[Board]:
         board.make(_MBUF[rng.randrange(cnt)])
         ply += 1
         boards.append(Board.from_fen(board.to_fen()))
-    # Dense, promotion-heavy stress positions (legal placement, both kings).
+    # Synthetic placements stress promotion-heavy positions.
     for fen in (
         "qq2k2q/8/8/3q4/q2q3q/8/8/QQ2K2Q w - - 0 1",
         "rnb1k2r/pp1p1ppp/4pn2/2b5/2B1P3/2N2N2/PP3PPP/R1B1K2R w KQkq - 0 8",
@@ -58,11 +58,6 @@ def _random_boards(n: int, seed: int = 20260911) -> list[Board]:
     ):
         boards.append(Board.from_fen(fen))
     return boards
-
-
-# ---------------------------------------------------------------------------
-# Gate 1: exact row counts, asserted from the generated tables
-# ---------------------------------------------------------------------------
 
 
 def test_contract_constants_match_architecture_json() -> None:
@@ -109,7 +104,6 @@ def test_psq_index_space_is_exactly_9216() -> None:
         assert len(idxs) == 768
         base = F.king_bucket(persp, ksq) * 768
         assert idxs == set(range(base, base + 768))
-        # all rows in bounds for every square/piece at this frame
     # Over all king squares the blocks tile the whole 9,216-row space.
     seen = set()
     for ksq in range(64):
@@ -119,9 +113,7 @@ def test_psq_index_space_is_exactly_9216() -> None:
     assert seen == set(range(F.PSQ_ROWS))
 
 
-# ---------------------------------------------------------------------------
 # FullThreats parity: literal port of the pinned C++ on python-chess tables
-# ---------------------------------------------------------------------------
 
 _SF_NVT = (0, 4, 10, 8, 8, 10, 0, 0, 0, 4, 10, 8, 8, 10, 0, 0)
 _SF_MAP = (
@@ -169,7 +161,7 @@ def _lit_tables():
         for frm in range(64):
             offsets[(p, frm)] = cpo
             if (p & 7) != 1 or 8 <= frm <= 55:
-                cpo += bin(_lit_pseudo(p, frm)).count("1")
+                cpo += _lit_pseudo(p, frm).bit_count()
         cum_piece[p], cum[p] = cpo, running
         running += _SF_NVT[p] * cpo
     assert running == 59808
@@ -190,7 +182,7 @@ def _lit_tables():
         for frm in range(64):
             atk = _lit_pseudo(p, frm)
             for to in range(64):
-                lut2[(p, frm, to)] = bin(((1 << to) - 1) & atk).count("1")
+                lut2[(p, frm, to)] = (((1 << to) - 1) & atk).bit_count()
     return lut1, offsets, lut2
 
 
@@ -314,9 +306,8 @@ def test_threat_semantics_exclusions() -> None:
     assert len(F.active_threat_indices(b4, WHITE)) == 1
     assert F.threat_index(WHITE, 4, KNIGHT, 18, 33, BISHOP) == F.active_threat_indices(b4, WHITE)[0]
 
-    # Pawn attacks a king: dead (king is never a target), and the king
-    # cannot generate features either -> zero rows.
-    b5 = Board.from_fen("4k3/8/8/2k5/1P6/8/8/4K3 w - - 0 1")  # Pb4 "attacks" kc5
+    # A pawn checking the king creates no threat row.
+    b5 = Board.from_fen("8/8/8/2k5/1P6/8/8/4K3 b - - 0 1")  # Pb4 "attacks" kc5
     assert len(F.active_threat_indices(b5, WHITE)) == 0
     # Pawn attacks a rook: live; the rook cannot attack the pawn back.
     b6 = Board.from_fen("4k3/8/8/8/1r6/2P5/8/4K3 w - - 0 1")  # c3 x b4 rook
@@ -333,9 +324,7 @@ def test_threat_active_bounds() -> None:
                 assert t.min() >= 0 and t.max() < F.THREAT_ROWS
 
 
-# ---------------------------------------------------------------------------
 # Compact pawn pairs
-# ---------------------------------------------------------------------------
 
 
 def test_pp_map_matches_spec_enumeration() -> None:
@@ -348,9 +337,8 @@ def test_pp_map_matches_spec_enumeration() -> None:
                 valid.append(b * (b - 1) // 2 + a)
     assert len(valid) == len(set(valid)) == 1488 == F.PP_ROWS
     assert valid == sorted(valid)
-    dense = {int(F.PP_OLD_TO_NEW[t]) for t in valid}
-    assert dense == set(range(F.PP_ROWS))
-    assert set(int(x) for x in F.PP_NEW_TO_OLD) == set(valid)
+    np.testing.assert_array_equal(F.PP_OLD_TO_NEW[valid], np.arange(F.PP_ROWS))
+    np.testing.assert_array_equal(F.PP_NEW_TO_OLD, valid)
 
 
 def test_pp_semantics() -> None:
@@ -371,9 +359,7 @@ def test_pp_semantics() -> None:
             assert len(set(pp.tolist())) == len(pp)
 
 
-# ---------------------------------------------------------------------------
 # Perspective symmetry: rotated + colour-swapped twin board
-# ---------------------------------------------------------------------------
 
 
 def _rotated_twin(board: Board) -> Board:
@@ -400,44 +386,37 @@ def test_mirror_consistency() -> None:
             assert sorted(fa.pp.tolist()) == sorted(fb.pp.tolist())
 
 
-# ---------------------------------------------------------------------------
-# Accumulator + integer contract (gate 4)
-# ---------------------------------------------------------------------------
-
-
-def _bounded_tables(seed: int = 1, scale: float = 1.0) -> F.FeatureTables:
-    rng = np.random.default_rng(seed)
+@pytest.fixture(scope="module")
+def bounded_tables() -> F.FeatureTables:
+    rng = np.random.default_rng(1)
     return F.FeatureTables(
-        bias=rng.integers(-F.BIAS_ABS_LIMIT, F.BIAS_ABS_LIMIT + 1, F.CHANNELS).astype(np.int16),
-        psq=rng.integers(-255, 256, (F.PSQ_ROWS, F.CHANNELS)).astype(np.int16),
-        thr=rng.integers(-63, 64, (F.THREAT_ROWS, F.CHANNELS)).astype(np.int8),
-        pp=rng.integers(-31, 32, (F.PP_ROWS, F.CHANNELS)).astype(np.int8),
+        bias=rng.integers(-F.BIAS_ABS_LIMIT, F.BIAS_ABS_LIMIT + 1, F.CHANNELS, dtype=np.int16),
+        psq=rng.integers(-255, 256, (F.PSQ_ROWS, F.CHANNELS), dtype=np.int16),
+        thr=rng.integers(-63, 64, (F.THREAT_ROWS, F.CHANNELS), dtype=np.int8),
+        pp=rng.integers(-31, 32, (F.PP_ROWS, F.CHANNELS), dtype=np.int8),
     )
 
 
-def test_accumulator_bound_proof() -> None:
-    # Gate 4 literal arithmetic.
-    assert 32 * 255 + 256 * 63 + 120 * 31 + 2040 == 30048 < 32767
-    assert F.ACCUMULATOR_ABS_BOUND == 30048
-    # Saturating tables at the declared limits: a maximal legal position's
-    # accumulator stays inside the proven envelope and inside int16.
-    tables = F.FeatureTables(
+@pytest.fixture(scope="module")
+def saturated_tables() -> F.FeatureTables:
+    return F.FeatureTables(
         bias=np.full(F.CHANNELS, 2040, np.int16),
         psq=np.full((F.PSQ_ROWS, F.CHANNELS), 255, np.int16),
         thr=np.full((F.THREAT_ROWS, F.CHANNELS), 63, np.int8),
         pp=np.full((F.PP_ROWS, F.CHANNELS), 31, np.int8),
     )
+
+
+def test_accumulator_bound_proof(saturated_tables) -> None:
+    assert 32 * 255 + 256 * 63 + 120 * 31 + 2040 == F.ACCUMULATOR_ABS_BOUND == 30048 < 32767
     dense = Board.from_fen("qq2k2q/8/8/3q4/q2q3q/8/8/QQ2K2Q w - - 0 1")
-    acc = F.Accumulator.refresh(tables, dense)
+    acc = F.Accumulator.refresh(saturated_tables, dense)
     peak = int(np.abs(acc.state.astype(np.int64)).max())
     assert peak <= 30048
 
 
-def test_accumulator_delta_parity_and_intermediate_safety() -> None:
-    """Delta path must equal full refresh, with every intermediate state
-    inside the int16 envelope (checked inside apply) and boundary states
-    inside the proven 30,048 bound."""
-    tables = _bounded_tables()
+def test_accumulator_delta_parity_and_intermediate_safety(bounded_tables) -> None:
+    tables = bounded_tables
     rng = random.Random(3)
     for board in _random_boards(80):
         frame = {p: F.frame_signature(p, board._king[p]) for p in (WHITE, BLACK)}
@@ -458,30 +437,19 @@ def test_accumulator_delta_parity_and_intermediate_safety() -> None:
             assert np.abs(acc.state[p].astype(np.int64)).max() <= 30048
 
 
-def test_accumulator_intermediate_remove_before_add() -> None:
-    """An add-first ordering could transiently leave the proven envelope;
-    removes-first plus int32 intermediates is the canonical safe protocol."""
-    tables = F.FeatureTables(
-        bias=np.full(F.CHANNELS, 2040, np.int16),
-        psq=np.full((F.PSQ_ROWS, F.CHANNELS), 255, np.int16),
-        thr=np.full((F.THREAT_ROWS, F.CHANNELS), 63, np.int8),
-        pp=np.full((F.PP_ROWS, F.CHANNELS), 31, np.int8),
-    )
-    dense = Board.from_fen("qq2k2q/8/8/3q4/q2q3q/8/8/QQ2K2Q w - - 0 1")
-    acc = F.Accumulator.refresh(tables, dense)
-    start = int(acc.state[WHITE][0])
-    # Swap one active PSQ row for another: remove-then-add returns to the
-    # envelope at every step; add-then-remove would need +255 headroom.
-    feats = F.active_psq_indices(dense, WHITE)
-    rem = F.FeatureTriple(np.array([feats[0]]), np.array([], np.int32), np.array([], np.int32))
-    add = F.FeatureTriple(np.array([feats[0] ^ 1]), np.array([], np.int32), np.array([], np.int32))
-    acc.apply(tables, WHITE, rem, add)
-    assert abs(int(acc.state[WHITE][0])) <= 30048
-    assert int(acc.state[WHITE][0]) == start - 255 + 255
+def test_accumulator_intermediate_remove_before_add(saturated_tables) -> None:
+    # Adding a saturated row first would exceed the accumulator bound.
+    acc = F.Accumulator()
+    acc.state[WHITE].fill(F.ACCUMULATOR_ABS_BOUND)
+    empty = np.array([], np.int32)
+    rem = F.FeatureTriple(np.arange(12), empty, empty)
+    add = F.FeatureTriple(np.arange(12, 24), empty, empty)
+    acc.apply(saturated_tables, WHITE, rem, add)
+    assert np.all(acc.state[WHITE] == F.ACCUMULATOR_ABS_BOUND)
 
 
-def test_dirty_capacity_and_bound_enforcement() -> None:
-    tables = _bounded_tables()
+def test_dirty_capacity_and_bound_enforcement(bounded_tables) -> None:
+    tables = bounded_tables
     acc = F.Accumulator.refresh(tables, Board.from_fen(START_FEN))
     too_many = F.FeatureTriple(
         np.arange(33, dtype=np.int32), np.array([], np.int32), np.array([], np.int32)
@@ -506,9 +474,9 @@ def test_dirty_capacity_and_bound_enforcement() -> None:
         F.validate_feature_tables(bad)
 
 
-def test_early_fusion_shared_channels() -> None:
+def test_early_fusion_shared_channels(bounded_tables) -> None:
     """All three row sets land in the SAME 512 channels before activation."""
-    tables = _bounded_tables()
+    tables = bounded_tables
     board = Board.from_fen(START_FEN)
     feats = F.active_features(board, WHITE)
     acc = F.Accumulator._compute(tables, feats)
@@ -527,14 +495,14 @@ def test_head_forward_mechanics() -> None:
         "psq": np.zeros((F.PSQ_ROWS, F.CHANNELS), np.int16),
         "thr": np.zeros((F.THREAT_ROWS, F.CHANNELS), np.int8),
         "pp": np.zeros((F.PP_ROWS, F.CHANNELS), np.int8),
-        "head_w1": rng.integers(-127, 128, (8, 512, 16)).astype(np.int8),
-        "head_b1": rng.integers(-4096, 4096, (8, 16)).astype(np.int32),
-        "head_w2": rng.integers(-127, 128, (8, 32, 32)).astype(np.int8),
-        "head_b2": rng.integers(-4096, 4096, (8, 32)).astype(np.int32),
-        "head_w3": rng.integers(-127, 128, (8, 96, 4)).astype(np.int8),
-        "head_b3": rng.integers(-4096, 4096, (8, 4)).astype(np.int32),
-        "psqt_w": rng.integers(-512, 512, (9216, 8)).astype(np.int16),
-        "psqt_b": rng.integers(-4096, 4096, (8,)).astype(np.int32),
+        "head_w1": rng.integers(-127, 128, (8, 512, 16), dtype=np.int8),
+        "head_b1": rng.integers(-4096, 4096, (8, 16), dtype=np.int32),
+        "head_w2": rng.integers(-127, 128, (8, 32, 32), dtype=np.int8),
+        "head_b2": rng.integers(-4096, 4096, (8, 32), dtype=np.int32),
+        "head_w3": rng.integers(-127, 128, (8, 96, 4), dtype=np.int8),
+        "head_b3": rng.integers(-4096, 4096, (8, 4), dtype=np.int32),
+        "psqt_w": rng.integers(-512, 512, (9216, 8), dtype=np.int16),
+        "psqt_b": rng.integers(-4096, 4096, (8,), dtype=np.int32),
         "_meta": {"scale_num": 3, "scale_shift": 1, "neural_bound": 10_000_000},
     }
     board = Board.from_fen("r1bqk2r/pp1n1pbp/2p1p1p1/4P3/2pP3N/2N1B1P1/PP2QPBP/R3K2R w KQkq - 4 12")
@@ -542,7 +510,7 @@ def test_head_forward_mechanics() -> None:
     acc = F.Accumulator.refresh(tables, board)
     v = F.paired_activations(acc.state, WHITE)
     assert v.shape == (512,) and v.min() >= 0 and v.max() <= 127
-    pc = bin(board._occ_all).count("1")
+    pc = board._occ_all.bit_count()
     psq_rows = (F.active_psq_indices(board, WHITE), F.active_psq_indices(board, BLACK))
     res = F.head_forward(model, acc.state, WHITE, pc, psq_rows)
     assert res["stack"] == min(7, max(0, (pc - 2) // 4))

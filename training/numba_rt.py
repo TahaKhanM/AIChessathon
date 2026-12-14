@@ -1,12 +1,7 @@
-"""Numba runtime for the exported RXF1 model.
+"""Numba reference for an exported RXF1 model.
 
-Decodes the packed payload once into runtime dtypes (int16/int8/int32) and
-evaluates with the deployed integer arithmetic: accumulator rows summed in
-int32 (the stored accumulator is int16; intermediates widen so no silent
-wrap is possible — the proven 30,048 bound is asserted by ``evaluate``),
-widened int32 paired products, int64 rescale.  This is the reference
-runtime the parity gate exercises; the engine hot path (W05) must agree
-with it on golden vectors.
+Accumulate sparse rows in int32. Keep hidden affine sums in int64 because
+a full-range bias plus a dot product can overflow int32 before the shift.
 """
 
 from __future__ import annotations
@@ -17,31 +12,6 @@ from numba import njit
 from training.export import read_export
 from training.feature_spec import SPEC
 from training.features import Encoded
-
-
-@njit(cache=True)
-def _unpack_packed(buf: np.ndarray, count: int, bits: int) -> np.ndarray:
-    out = np.empty(count, dtype=np.int64)
-    buffer = np.uint64(0)
-    available = 0
-    offset = 0
-    mask = np.uint64((1 << bits) - 1)
-    sign = np.uint64(1 << (bits - 1))
-    for i in range(count):
-        while available < bits:
-            buffer |= np.uint64(buf[offset]) << np.uint64(available)
-            available += 8
-            offset += 1
-        value = buffer & mask
-        buffer >>= np.uint64(bits)
-        available -= bits
-        v = np.int64(value)
-        if value & sign:
-            v -= np.int64(1) << np.int64(bits)
-        out[i] = v
-    if buffer != 0:
-        raise ValueError("nonzero terminal padding")
-    return out
 
 
 @njit(cache=True)
@@ -71,13 +41,7 @@ def evaluate_nb(
     hid_shift: int,
     sq_shift: int,
 ) -> np.ndarray:
-    """Exact deployed-arithmetic evaluation.
-
-    Returns int64 array [scalar, W, D, L, max_abs_acc].
-    Accumulator arithmetic runs in int32 (the storage dtype is int16 per
-    contract; intermediates widen so a malformed row list cannot wrap —
-    the wrapper asserts the proven 30,048 bound on res[4]).
-    """
+    """Return [scalar, W, D, L, max_abs_acc] in int64."""
     acc = np.zeros((2, channels), dtype=np.int32)
     for c in range(channels):
         acc[0, c] = np.int32(ft_b[c])
@@ -127,16 +91,11 @@ def evaluate_nb(
     n1 = w1.shape[1]
     n2 = w2.shape[1]
     o1 = np.empty(2 * n1, dtype=np.int32)
-    z1 = np.empty(n1, dtype=np.int32)
     for i in range(n1):
         z = np.int64(b1[head, i])
         for j in range(2 * hc):
             z += np.int64(w1[head, i, j]) * np.int64(inp[j])
-        z1[i] = np.int32(z)
-    for i in range(n1):
-        # deployed activation: square the UNCLIPPED shifted affine
-        # (engine _head_scalar_nb / features._hidden_activation)
-        c = z1[i] >> hid_shift
+        c = z >> hid_shift
         sq64 = (np.int64(c) * np.int64(c)) >> sq_shift
         sq = np.int32(127 if sq64 > 127 else sq64)
         if c < 0:
@@ -150,7 +109,7 @@ def evaluate_nb(
         z = np.int64(b2[head, i])
         for j in range(2 * n1):
             z += np.int64(w2[head, i, j]) * np.int64(o1[j])
-        c = np.int32(z) >> hid_shift
+        c = z >> hid_shift
         sq64 = (np.int64(c) * np.int64(c)) >> sq_shift
         sq = np.int32(127 if sq64 > 127 else sq64)
         if c < 0:
@@ -188,44 +147,12 @@ class NumbaRuntime:
 
     def __init__(self, path: str):
         self.header, self.model = read_export(path)
-        s = SPEC
-        self.channels = s.channels
-        self.hc = s.half_channels
-        self.prod_shift = s.numeric.paired_product_shift
-        self.hid_shift = s.numeric.hidden_affine_shift
-        self.sq_shift = s.numeric.square_activation_shift
-        # warm the jit on a zero feature set
         empty = np.zeros(0, dtype=np.int32)
-        evaluate_nb(
-            self.model.psq_w,
-            self.model.thr_w,
-            self.model.pp_w,
-            self.model.ft_b,
-            self.model.w1,
-            self.model.b1,
-            self.model.w2,
-            self.model.b2,
-            self.model.w3,
-            self.model.b3,
-            self.model.psqt_w,
-            self.model.psqt_b,
-            empty,
-            empty,
-            empty,
-            empty,
-            empty,
-            empty,
-            0,
-            self.channels,
-            self.hc,
-            self.prod_shift,
-            self.hid_shift,
-            self.sq_shift,
-        )
+        self._evaluate(empty, empty, empty, empty, empty, empty, 0)
 
-    def evaluate(self, enc: Encoded) -> tuple[int, tuple[int, int, int], int]:
+    def _evaluate(self, psq0, thr0, pp0, psq1, thr1, pp1, head):
         m = self.model
-        res = evaluate_nb(
+        return evaluate_nb(
             m.psq_w,
             m.thr_w,
             m.pp_w,
@@ -238,6 +165,22 @@ class NumbaRuntime:
             m.b3,
             m.psqt_w,
             m.psqt_b,
+            psq0,
+            thr0,
+            pp0,
+            psq1,
+            thr1,
+            pp1,
+            head,
+            SPEC.channels,
+            SPEC.half_channels,
+            SPEC.numeric.paired_product_shift,
+            SPEC.numeric.hidden_affine_shift,
+            SPEC.numeric.square_activation_shift,
+        )
+
+    def evaluate(self, enc: Encoded) -> tuple[int, tuple[int, int, int], int]:
+        res = self._evaluate(
             enc.psq[0],
             enc.threats[0],
             enc.pawn_pairs[0],
@@ -245,11 +188,6 @@ class NumbaRuntime:
             enc.threats[1],
             enc.pawn_pairs[1],
             enc.head,
-            self.channels,
-            self.hc,
-            self.prod_shift,
-            self.hid_shift,
-            self.sq_shift,
         )
         if res[4] > SPEC.numeric.accumulator_proven_abs_bound:
             raise ValueError(f"|acc| {res[4]} > {SPEC.numeric.accumulator_proven_abs_bound}")

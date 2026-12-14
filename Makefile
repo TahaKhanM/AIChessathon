@@ -15,4 +15,4 @@ lint:
 format:
 	$(RUFF) format .
 benchmark:
-	$(PYTHON) -m bench.run --depth 3 --repeats 3
+	$(PYTHON) -m tests.benchmark --depth 3 --repeats 3

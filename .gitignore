@@ -27,10 +27,11 @@ models/
 checkpoints/
 dist/
 build/
-bench/results/
+benchmark.json
 *.zip
 *.pt
 *.pth
 *.onnx
 *.npy
 *.npz
+*.rxf1
