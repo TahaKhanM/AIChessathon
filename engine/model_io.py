@@ -62,9 +62,7 @@ class ModelFormatError(ValueError):
     """Raised when a model blob fails header, hash or range validation."""
 
 
-# ---------------------------------------------------------------------------
 # Signed fixed-width codec (little-endian bit stream, two's complement)
-# ---------------------------------------------------------------------------
 
 
 def _field_range(bits: int) -> tuple[int, int]:
@@ -199,9 +197,7 @@ def unpack_signed_slow(data: bytes, count: int, bits: int) -> list[int]:
     return out
 
 
-# ---------------------------------------------------------------------------
 # Model container
-# ---------------------------------------------------------------------------
 
 # (field name, kind, shape, coefficient bound). ``pK`` packs at K bits when
 # FLAG_PACKED is set and stores the runtime dtype raw otherwise.
@@ -382,9 +378,7 @@ def read_model(blob: bytes, *, require_canonical: bool = True) -> Model:
     return model
 
 
-# ---------------------------------------------------------------------------
 # Byte accounting (mirrors validate_spec.payload; tests diff it vs the JSON)
-# ---------------------------------------------------------------------------
 
 
 def payload_accounting(

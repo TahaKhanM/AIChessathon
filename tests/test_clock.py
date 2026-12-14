@@ -8,20 +8,21 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 
-from engine.clock_b.allocator import SoftAllocator
-from engine.clock_b.commit import committed_move
-from engine.clock_b.deadline import (
+from engine.agent_rx import committed_move
+from engine.clock import (
+    MTG_CAP,
+    MTG_FLOOR,
     Deadline,
+    SoftAllocator,
+    SoftScaler,
+    estimated_moves_to_go,
     hard_deadline_ns,
     measure_unwind_ns,
     now_ns,
-    validate_compiled_clock,
 )
-from engine.clock_b.horizon import MTG_CAP, MTG_FLOOR, estimated_moves_to_go
-from engine.clock_b.scaler import SoftScaler
+from engine.kernels.nclock import clock_ns
 from engine.movegen import generate_legal
 from engine.state import GameState
-
 
 START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
@@ -199,9 +200,8 @@ def test_unwind_margin_dominates_measured_tail() -> None:
 
 
 def test_compiled_clock_is_monotonic() -> None:
-    rec = validate_compiled_clock()
-    assert rec["ok"] is True
-    assert rec["nondecreasing"] is True
+    before = clock_ns()
+    assert clock_ns() >= before > 0
 
 
 def test_now_ns_is_monotonic() -> None:

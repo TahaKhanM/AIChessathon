@@ -72,15 +72,7 @@ def _searcher(mib: int = 1, **kw) -> Searcher:
 
 
 class _CommitTap:
-    """Record every COMPLETED iteration's committed (move, score, depth, pv).
-
-    ``search()`` commits an iteration by assigning ``info.root_best`` to
-    ``result.move`` and then calling ``self._extract_pv(depth)``. Tapping
-    that call captures ``root_best``/``root_score``/``pv`` at exactly the
-    values the driver committed for that iteration. An aborted iteration
-    never reaches the call, so ``last`` is always the last completed
-    commit — the provenance reference.
-    """
+    """Capture committed moves when search extracts the completed line."""
 
     def __init__(self, s: Searcher) -> None:
         self.s = s
@@ -142,16 +134,8 @@ def _assert_committed(res, tap: _CommitTap, gs: GameState, root_hint: int = 0) -
     assert res.score == last["score"]
 
 
-# ---------------------------------------------------------------------------
-# Gate 2 — deterministic regressions (FAIL on the pre-repair driver)
-# ---------------------------------------------------------------------------
-
-
 def test_regression_abort_returns_committed_move_known_case() -> None:
-    """The reviewer's measured case: ENDGAME with node_limit=251.
-
-    Pre-repair driver played the torn iteration's root_best (b4f4) over
-    the committed completed-iteration move (e2e4)."""
+    """A stop at node 251 used to replace e2e4 with the incomplete b4f4."""
     s = _searcher(4)
     gs = GameState.from_fen(ENDGAME)
     tap = _CommitTap(s)
@@ -314,34 +298,15 @@ def test_pre_fifty_mate_in_one_play_path_still_searches() -> None:
     assert s.info.nodes > 0
 
 
-# ---------------------------------------------------------------------------
-# Gate 1 — >= 20,000 randomized abort points, committed-PV provenance
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("target", [256, pytest.param(ABORTS_TARGET, marks=pytest.mark.slow)])
-def test_abort_committed_move_gate(target: int) -> None:
-    """Aborting mid-iteration never returns a torn root move.
-
-    For every aborted search with at least one completed iteration the
-    returned (move, score, depth, pv) must equal the LAST completed
-    commit; with zero completed iterations the move is the pre-search
-    legal fallback. Both abort mechanisms are exercised — the node limit
-    and the monotonic hard clock — and the abort point's poll-site phase
-    (``info.phase``: 1 = _ab, 2 = _qs, 0 = driver) is histogrammed.
-    """
+def test_abort_keeps_completed_move(target: int) -> None:
+    """Interrupt both main and quiescence search with node and time limits."""
     rng = random.Random(0xB03F1)  # independent of prior gates' seeds
     s = _searcher(4)
     aborts = 0
     with_committed = 0
-    overwrites = 0
-    pv_tears = 0
-    exceptions = 0
-    trials = 0
-    phases_all: dict[int, int] = {}
-    phases_ow: dict[int, int] = {}
+    phases = set()
     clock_aborts = 0
-    examples = []
     while aborts < target:
         fen = rng.choice(ABORT_FENS)
         gs = GameState.from_fen(fen)
@@ -383,57 +348,20 @@ def test_abort_committed_move_gate(target: int) -> None:
         tap = _CommitTap(srch)
         try:
             res = srch.search(gs, max_depth=10, root_hint=hint, **kw)
-        except Exception:
+        finally:
             tap.close()
-            raise
-        tap.close()
-        trials += 1
         if not res.aborted:
             continue
         aborts += 1
         if use_clock:
             clock_aborts += 1
-        phases_all[srch.info.phase] = phases_all.get(srch.info.phase, 0) + 1
-        try:
-            _assert_committed(res, tap, gs, hint)
-            if tap.last is not None:
-                with_committed += 1
-        except AssertionError:
-            exceptions += 1
-            overwrites += 1
-            phases_ow[srch.info.phase] = phases_ow.get(srch.info.phase, 0) + 1
-            if res.pv and res.pv[0] != res.move:
-                pv_tears += 1
-            if len(examples) < 8:
-                examples.append(
-                    dict(
-                        fen=fen.split()[0],
-                        kw={k: v for k, v in kw.items() if k != "hard_ns"},
-                        played=move_to_uci(res.move),
-                        committed=(move_to_uci(tap.last["move"]) if tap.last else None),
-                        pv=res.pv_uci,
-                        depth=res.depth,
-                        phase=srch.info.phase,
-                        clock=use_clock,
-                    )
-                )
-    print(
-        f"\nabort-PV gate: trials={trials} aborts={aborts} "
-        f"(clock={clock_aborts}) with_committed={with_committed} "
-        f"overwrites={overwrites} pv_tears={pv_tears} exceptions={exceptions}"
-    )
-    print(f"phase_at_abort={dict(sorted(phases_all.items()))} phase_at_overwrite={phases_ow}")
-    for ex in examples:
-        print(" example", ex)
-    assert exceptions == 0, f"{exceptions} torn-PV returns"
-    # Coverage: both poll-site phases and a strong completed-iteration body.
-    assert phases_all.get(1, 0) > 0 and phases_all.get(2, 0) > 0
+        phases.add(srch.info.phase)
+        _assert_committed(res, tap, gs, hint)
+        with_committed += tap.last is not None
+    assert {1, 2} <= phases
+    assert 0 < clock_aborts < target
     assert with_committed >= target // 2
 
-
-# ---------------------------------------------------------------------------
-# Gate 3 — root-terminal agreement with the official referee, >= 50,000
-# ---------------------------------------------------------------------------
 
 # referee_terminal() termination name -> REASONS bucket for the root note.
 _ROOT_REASON = {
@@ -522,19 +450,8 @@ def _root_search_compare(cb: chess.Board, gs: GameState, s: Searcher, bad: list)
 
 
 @pytest.mark.parametrize("target", [1000, pytest.param(TERMINAL_POSITIONS, marks=pytest.mark.slow)])
-def test_root_terminal_agreement_gate(target: int) -> None:
-    """``_ab`` at ply 0 and ``search()`` both agree with the referee on
-    a deterministic sample of terminal and near-terminal positions.
-    The extended profile uses at least 50,000 positions.
-
-    Terminal roots return exactly the referee's decision — DRAW (0) for
-    every draw rule, -MATE for a mated root — and never run a live search
-    (the single-node delta proves it). Non-terminal roots always run a
-    real search (nodes > 1). The referee's ordering is exercised at every
-    contested boundary: mate vs cap, mate vs fifty, threefold vs fifty,
-    fivefold vs seventyfive, twofold (in-tree draw heuristic) vs the
-    root's real threefold requirement.
-    """
+def test_terminal_scores_match_referee(target: int) -> None:
+    """Check the recursive root and public driver against python-chess."""
     rng = random.Random(0x7E3D)
     s = _searcher(1)
     reasons: dict[str, int] = {}

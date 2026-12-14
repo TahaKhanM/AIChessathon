@@ -72,10 +72,7 @@ CLUSTER = 4
 AGE_MASK = 63
 INF = 32000
 
-
-# ---------------------------------------------------------------------------
 # TT word packing — mirrors tt._pack / _unpack / _unpack_ctx bit-for-bit
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -164,9 +161,7 @@ def _score_cutoff_ok(half, horizon, rep, unknown, e_half, e_hband, e_depth, e_re
     return True
 
 
-# ---------------------------------------------------------------------------
 # probe / store — mirrors TranspositionTable.probe_into / store
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -293,9 +288,7 @@ def k_tt_store(
     L[X_ST + I_WRITES] += 1
 
 
-# ---------------------------------------------------------------------------
 # ordering + correction histories — mirrors history.HistoryTables
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)

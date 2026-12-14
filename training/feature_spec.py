@@ -4,18 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
+from pathlib import Path
 from dataclasses import asdict, dataclass, field
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ARCHITECTURE_JSON = os.path.join(REPO_ROOT, "spec", "RX_FINAL_PLAN", "architecture.json")
-SCHEMA_DIR = os.path.join(REPO_ROOT, "training", "schema")
+ARCHITECTURE_JSON = Path(__file__).with_name("architecture.json")
 SCHEMA_VERSION = "rx-final-2"
-
-THREAT_SOURCE_PIN = (
-    "official-stockfish/Stockfish@59aae690f91d6f69aac194f447d84b4a2c3be778:"
-    "src/nnue/features/full_threats.{h,cpp}"
-)
 
 
 @dataclass(frozen=True)
@@ -102,14 +95,11 @@ class FeatureSpec:
         """Build the versioned artifact directly from the active schema."""
         return {"schema_id": self.schema_id, **json.loads(self.canonical_json())}
 
-    def write_artifact(self, directory: str = SCHEMA_DIR) -> str:
-        os.makedirs(directory, exist_ok=True)
-        fname = f"f512_ef_k12_16_32.{self.schema_version}.json"
-        path = os.path.join(directory, fname)
-        payload = self.schema_dict()
-        with open(path, "wb") as fh:
-            fh.write(json.dumps(payload, indent=2, sort_keys=True).encode() + b"\n")
-        return path
+    def write_artifact(self, directory: str) -> str:
+        output = Path(directory) / f"f512_ef_k12_16_32.{self.schema_version}.json"
+        output.parent.mkdir(exist_ok=True, parents=True)
+        output.write_text(json.dumps(self.schema_dict(), indent=2, sort_keys=True) + "\n")
+        return str(output)
 
 
 def load_spec() -> FeatureSpec:
@@ -182,20 +172,8 @@ def load_spec() -> FeatureSpec:
         square_activation_shift=int(n["square_activation_shift"]),
         accumulator_dtype=f["accumulator"]["dtype"],
         accumulator_proven_abs_bound=int(f["accumulator"]["proven_abs_bound"]),
-        # u = sigmoid(raw / 2^divisor).  divisor=8 puts the raw scalar in
-        # ~centipawn units (s=256, vs the BCE-fitted teacher s~=275), so the
-        # integer head only needs |raw| ~ 2k for the full useful u range —
-        # reachable under AdamW drift in thousands (not millions) of steps.
-        # The deployed cp transform raw -> cp = raw*cp_num >> cp_shift maps
-        # the s=256 domain onto the fitted s=275 teacher convention.
+        # Train against sigmoid(raw / 256) and convert to the teacher's cp scale on export.
         scalar_u_log2_divisor=8,
-        # Deployed leaf constants are read from the authoritative JSON
-        # (numeric_contract.leaf_transform_export_defaults, added by the
-        # the JSON is the single source of truth).
-        # Deployed score clamp: mate-in-N scores occupy [27952, 30000)
-        # (engine/tt.py MATE=30000, MATE_IN_MAX=MATE-2048).  A clamped neural
-        # score must never equal a mate sentinel, so score_bound is one below
-        # the band start (engine/evaluate.py NEURAL_BOUND mirrors this).
         cp_num=int(n["leaf_transform_export_defaults"]["scale_num"]),
         cp_shift=int(n["leaf_transform_export_defaults"]["scale_shift"]),
         score_bound=int(n["leaf_transform_export_defaults"]["neural_bound"]),
@@ -261,7 +239,4 @@ def sanity_check(spec: FeatureSpec) -> None:
 
 SPEC = load_spec()
 
-if __name__ == "__main__":
-    sanity_check(SPEC)
-    print(SPEC.write_artifact())
-    print("schema_id:", SPEC.schema_id)
+sanity_check(SPEC)

@@ -27,7 +27,7 @@ models/
 checkpoints/
 dist/
 build/
-bench/results/
+benchmark.json
 *.zip
 *.pt
 *.pth

@@ -51,9 +51,7 @@ from engine.search import REASONS, SEARCH_PATH
 from engine.state import MAX_GAME
 from engine import evaluate as _ev
 
-# ---------------------------------------------------------------------------
 # Dimensions (all derived from the owning modules — never restated).
-# ---------------------------------------------------------------------------
 
 PATH = SEARCH_PATH  # 832 — max search ply index
 SS = SEARCH_PATH + 8  # search-stack array length
@@ -64,9 +62,7 @@ MCAP = MAX_MOVES  # 256 moves per ply
 CHANNELS = _features.CHANNELS
 FINNY_FRAMES = 24  # bucket(12) << 1 | mirror(2)
 
-# ---------------------------------------------------------------------------
 # ctx tuple indices
-# ---------------------------------------------------------------------------
 
 AU = 0  # uint64 arena
 AI = 1  # int64  arena
@@ -78,9 +74,7 @@ AU32 = 6  # uint32 arena
 CTT = 7  # int64 transposition clusters (shared array)
 N_CTX = 8
 
-# ---------------------------------------------------------------------------
 # Region offsets — AU (uint64)
-# ---------------------------------------------------------------------------
 
 X_BB = 0  # 12 piece bitboards
 X_OCC = X_BB + 12  # 3: white occ, black occ, all occ
@@ -99,9 +93,7 @@ J_KEY = 0
 J_EPKEY = 1
 J_TTMASK = 2
 
-# ---------------------------------------------------------------------------
 # Region offsets — AI (int64)
-# ---------------------------------------------------------------------------
 
 X_ST = 0  # N_ST scalar fields (I_* below)
 X_KING = X_ST + 64  # 2 king squares
@@ -165,9 +157,7 @@ N_ST = 64
 # PARAM_ORDER tuple + its assert against PARAM_DEFAULTS lives further down.
 N_PARAMS = 88
 
-# ---------------------------------------------------------------------------
 # Region offsets — A32 (int32)
-# ---------------------------------------------------------------------------
 
 X_MOVES = 0  # PATH*MCAP move lists
 X_SCORES = X_MOVES + PATH * MCAP
@@ -212,9 +202,7 @@ X_B3 = X_B2 + 8 * 32  # 8*4
 X_PSQTB = X_B3 + 8 * 4  # 8
 A32_LEN = X_PSQTB + 8
 
-# ---------------------------------------------------------------------------
 # Region offsets — A16 (int16)
-# ---------------------------------------------------------------------------
 
 X_ACC = 0  # SS*2*CHANNELS accumulator stack
 X_FACC = X_ACC + SS * 2 * CHANNELS  # 2*24*512 finny accumulators
@@ -224,9 +212,7 @@ X_PSQW = X_BIAS + CHANNELS  # 9216*512
 X_PSQTW = X_PSQW + 9216 * CHANNELS  # 9216*8
 A16_LEN = X_PSQTW + 9216 * 8
 
-# ---------------------------------------------------------------------------
 # Region offsets — A8 (int8)
-# ---------------------------------------------------------------------------
 
 X_MB = 0  # 64 mailbox
 X_SMB = X_MB + 64  # 64 accumulator-shadow mailbox
@@ -240,9 +226,7 @@ X_W2 = X_W1 + 8 * 16 * CHANNELS  # 8*32*32
 X_W3 = X_W2 + 8 * 32 * 32  # 8*4*96
 A8_LEN = X_W3 + 8 * 4 * 96
 
-# ---------------------------------------------------------------------------
 # Region offsets — AU8 (uint8), AU32 (uint32)
-# ---------------------------------------------------------------------------
 
 X_AVALID = 0  # SS*2
 X_AFRAME = X_AVALID + SS * 2  # SS*2
@@ -273,10 +257,8 @@ U_CASTLE, U_EP, U_HALF, U_FULL, U_KING, U_PLY = range(6)
 LOG_STRIDE = 5
 ROOT_SCORE_SENT = np.int32(0x7FFFFFFF)
 
-# ---------------------------------------------------------------------------
 # Shared read-only geometry tables (built once from the board and feature modules; the
 # compiled kernels index them as globals — Numba freezes the array objects).
-# ---------------------------------------------------------------------------
 
 TABLES = {
     "PAWN_ATK": np.asarray(PAWN_ATK, dtype=np.uint64),  # [2,64]
@@ -314,9 +296,7 @@ from engine.search import _PSQT as _PSQT_DICT  # noqa: E402
 TABLES["PSQT"] = np.stack([np.asarray(_PSQT_DICT[t], dtype=np.int32) for t in range(6)])
 MASK64_U = np.uint64(MASK64)
 
-# ---------------------------------------------------------------------------
 # Parameter packing — fixed order, asserted against DEFAULT_PARAMS.
-# ---------------------------------------------------------------------------
 
 PARAM_ORDER = (
     "rfp_depth",
@@ -615,9 +595,6 @@ def build_ctx(
         st[I_NEURALBOUND] = int(w.neural_bound)
 
     return (au, ai, a32, a16, a8, au8, au32, tt_clusters)
-
-
-# -- python-side shaped views over the arenas (driver/tests only) ------------
 
 
 def views(ctx: tuple) -> dict:

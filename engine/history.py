@@ -160,8 +160,6 @@ class HistoryTables:
         self.threat.fill(0)
         self.corr.fill(0)
 
-    # -- ordering scores ----------------------------------------------------
-
     def quiet_score(
         self,
         board: Board,
@@ -196,8 +194,6 @@ class HistoryTables:
         if p1 < 0:
             return 0
         return int(self.counter[p1, t1])
-
-    # -- ordering updates ---------------------------------------------------
 
     def update_quiets(
         self,
@@ -254,8 +250,6 @@ class HistoryTables:
     ) -> None:
         b = stat_bonus(depth, bonus_cap, self.bonus_quad, self.bonus_lin, self.bonus_const)
         self.capture[piece, to, victim] = hist_update(int(self.capture[piece, to, victim]), b)
-
-    # -- correction history -------------------------------------------------
 
     def correction_cp(self, board: Board, stm: int) -> int:
         """Centipawn correction to add to the RAW static eval for ``stm``."""

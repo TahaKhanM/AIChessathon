@@ -2,7 +2,7 @@
 
 import pytest
 
-from bench.run import POSITIONS, measure
+from tests.benchmark import POSITIONS, measure
 
 
 def test_per_position_results():

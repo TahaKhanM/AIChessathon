@@ -9,7 +9,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-# ---------------------------------------------------------------------------
 # calibrations: cp -> u is per-teacher/per-calibration_id, versioned here.
 
 
@@ -47,7 +46,6 @@ def register_calibration(cal: CpCalibration) -> None:
     CALIBRATIONS[cal.name] = cal
 
 
-# ---------------------------------------------------------------------------
 # The relabeller uses 32002 for skipped records. Reject it at every public
 # decoding boundary: clipping would turn missing supervision into a win label.
 
@@ -152,7 +150,6 @@ def mate_to_u(mate_plies: int) -> float:
     return 1.0 if mate_plies > 0 else 0.0
 
 
-# ---------------------------------------------------------------------------
 # target extraction
 
 

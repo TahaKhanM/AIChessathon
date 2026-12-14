@@ -25,7 +25,7 @@ from engine.board import (
 )
 from engine.movegen import generate_legal
 
-ARCH_PATH = Path(__file__).resolve().parents[1] / "spec" / "RX_FINAL_PLAN" / "architecture.json"
+ARCH_PATH = Path(__file__).resolve().parents[1] / "training" / "architecture.json"
 ARCH = json.loads(ARCH_PATH.read_text())
 SPEC = ARCH["features"]
 
@@ -58,11 +58,6 @@ def _random_boards(n: int, seed: int = 20260911) -> list[Board]:
     ):
         boards.append(Board.from_fen(fen))
     return boards
-
-
-# ---------------------------------------------------------------------------
-# Gate 1: exact row counts, asserted from the generated tables
-# ---------------------------------------------------------------------------
 
 
 def test_contract_constants_match_architecture_json() -> None:
@@ -119,9 +114,7 @@ def test_psq_index_space_is_exactly_9216() -> None:
     assert seen == set(range(F.PSQ_ROWS))
 
 
-# ---------------------------------------------------------------------------
 # FullThreats parity: literal port of the pinned C++ on python-chess tables
-# ---------------------------------------------------------------------------
 
 _SF_NVT = (0, 4, 10, 8, 8, 10, 0, 0, 0, 4, 10, 8, 8, 10, 0, 0)
 _SF_MAP = (
@@ -333,9 +326,7 @@ def test_threat_active_bounds() -> None:
                 assert t.min() >= 0 and t.max() < F.THREAT_ROWS
 
 
-# ---------------------------------------------------------------------------
 # Compact pawn pairs
-# ---------------------------------------------------------------------------
 
 
 def test_pp_map_matches_spec_enumeration() -> None:
@@ -371,9 +362,7 @@ def test_pp_semantics() -> None:
             assert len(set(pp.tolist())) == len(pp)
 
 
-# ---------------------------------------------------------------------------
 # Perspective symmetry: rotated + colour-swapped twin board
-# ---------------------------------------------------------------------------
 
 
 def _rotated_twin(board: Board) -> Board:
@@ -400,9 +389,7 @@ def test_mirror_consistency() -> None:
             assert sorted(fa.pp.tolist()) == sorted(fb.pp.tolist())
 
 
-# ---------------------------------------------------------------------------
 # Accumulator + integer contract (gate 4)
-# ---------------------------------------------------------------------------
 
 
 def _bounded_tables(seed: int = 1, scale: float = 1.0) -> F.FeatureTables:
@@ -416,7 +403,6 @@ def _bounded_tables(seed: int = 1, scale: float = 1.0) -> F.FeatureTables:
 
 
 def test_accumulator_bound_proof() -> None:
-    # Gate 4 literal arithmetic.
     assert 32 * 255 + 256 * 63 + 120 * 31 + 2040 == 30048 < 32767
     assert F.ACCUMULATOR_ABS_BOUND == 30048
     # Saturating tables at the declared limits: a maximal legal position's

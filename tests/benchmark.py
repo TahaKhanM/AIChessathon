@@ -42,7 +42,7 @@ def source_digest() -> str:
     root = Path(__file__).resolve().parents[1]
     digest = hashlib.sha256()
     paths = sorted((root / "engine").rglob("*.py"))
-    paths += [root / "engine/clock_b/horizon_table.json", Path(__file__).resolve()]
+    paths.append(Path(__file__).resolve())
     for path in paths:
         data = path.read_bytes()
         digest.update(path.relative_to(root).as_posix().encode() + b"\0")

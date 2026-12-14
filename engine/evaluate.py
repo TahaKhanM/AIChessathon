@@ -80,11 +80,9 @@ import engine.movegen as _mg
 import engine.features as _features
 from engine.tt import MATE_IN_MAX
 
-# ============================================================================
 # Contract constants — every value is asserted against
-# spec/RX_FINAL_PLAN/architecture.json by tests/test_evaluate.py; the JSON is
-# authoritative and this table exists so the runtime does not read spec/ files.
-# ============================================================================
+# training/architecture.json by tests/test_evaluate.py; the JSON is
+# authoritative and this table exists so the runtime needs no training files.
 
 CHANNELS = 512
 HALF = CHANNELS // 2
@@ -138,17 +136,14 @@ SCALE_SHIFT = _features.LEAF_SCALE_SHIFT
 # Strictly below the mate band: mate-in-N scores occupy [MATE_IN_MAX, MATE).
 # A clipped neural score must never equal a mate sentinel, so the clamp is
 # MATE_IN_MAX - 1 = 27951 (spec: "bounded strictly inside mate score band;
-# enforce after exact exported transforms"; spec/RX_FINAL_PLAN/architecture.json).
+# enforce after exact exported transforms"; training/architecture.json).
 NEURAL_BOUND = MATE_IN_MAX - 1
 
 U64 = np.uint64
 U0 = np.uint64(0)
 U1 = np.uint64(1)
 
-
-# ============================================================================
 # Geometry tables
-# ============================================================================
 
 
 def _pc(x: int) -> int:
@@ -236,13 +231,10 @@ MSB8_A = _T["MSB8"]
 _BETWEEN_A = np.asarray(_mg.BETWEEN, dtype=np.uint64)
 _LINE_A = np.asarray(_mg.LINE, dtype=np.uint64)
 
-
-# ============================================================================
 # Threat index LUTs — canonical tables are built by features.py exactly as
 # the pinned Stockfish full_threats.{h,cpp}; here they are re-indexed from
 # SF piece codes ((colour<<3)|(type+1)) into engine codes (colour*6+type)
 # so the kernels never pay the conversion.
-# ============================================================================
 
 
 def _build_threat_luts() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -298,9 +290,7 @@ def pp_row_py(persp: int, c_a: int, sq_a: int, c_b: int, sq_b: int, ksq: int) ->
     return _features.pawn_pair_index(persp, ksq, c_a * 6 + PAWN, sq_a, c_b * 6 + PAWN, sq_b)
 
 
-# ============================================================================
 # Numba bit helpers
-# ============================================================================
 
 
 @njit(cache=True)
@@ -355,12 +345,10 @@ def _ray_attacks(sq, occ, pos, neg):
     return atk
 
 
-# ============================================================================
 # Dirty-threat op emitter — the incremental update_piece_threats port.
 # Row ids resolve through the canonical feature tables (engine/features.py
 # via _threat_row_nb/_psq_row_nb/_pp_row_from_ids); nothing below re-encodes
 # the feature set.
-# ============================================================================
 
 
 @njit(cache=True)
@@ -464,9 +452,7 @@ def _update_piece_threats(mb, bb, occ, pc, put, s, no_rays, compute_ray, dts, n)
     return n
 
 
-# --- scratch piece ops ----------------------------------------------------
-
-
+# --- scratch piece ops
 @njit(cache=True)
 def _sq_clear(mb, bb, occ_c, s):
     pc = mb[s]
@@ -605,9 +591,7 @@ def _reverse_ops(mb, bb, occ_c, occ, ops, n):
     return occ
 
 
-# --- row resolution (ops -> per-perspective row lists) ---------------------
-
-
+# --- row resolution (ops -> per-perspective row lists)
 @njit(cache=True)
 def _threat_row_nb(a, d, fo, to_):
     idx = _T_BASE[a, d, 1 if fo < to_ else 0] + _T_OFF[a, fo] + _T_SUB[a, fo, to_]
@@ -743,9 +727,7 @@ def _pp_rows(pw_b, pb_b, pw_a, pb_a, persp, orient, out_add, out_rem):
     return na, nr
 
 
-# --- full enumeration (refresh) --------------------------------------------
-
-
+# --- full enumeration (refresh)
 @njit(cache=True)
 def _enum_psq(mb, persp, bucket, orient, out):
     n = 0
@@ -920,9 +902,7 @@ def _enum_pp(pw, pb, persp, orient, out):
     return n
 
 
-# ============================================================================
 # Weights
-# ============================================================================
 
 
 class EvalWeights:
@@ -1033,9 +1013,8 @@ class EvalWeights:
             assert a.dtype == np.int8
 
 
-# ============================================================================
 # Accumulator application kernels (removals before additions, int16 safe)
-# ============================================================================
+
 #
 # The accumulator lane is int32 scratch, not int16.  These kernels
 # are signature-pinned to ``int32[:]`` accumulators so a caller can NEVER
@@ -1162,9 +1141,7 @@ def _check_acc(name: str, acc: np.ndarray) -> None:
         raise BoundViolation(f"{name}: |acc| {peak} > {ACC_BOUND}")
 
 
-# ============================================================================
 # Paired transform + heads — reference (NumPy) and Numba kernels
-# ============================================================================
 
 
 def paired_transform_ref(acc_p: np.ndarray) -> np.ndarray:
@@ -1291,9 +1268,7 @@ def _head_wdl_nb(x, w1, b1, w2, b2, w3, b3, bucket, out):
         out[k] = s64
 
 
-# ============================================================================
 # Incremental accumulator stack
-# ============================================================================
 
 
 class AccumulatorOverflow(RuntimeError):
@@ -1378,8 +1353,6 @@ class Stack:
         self._socc = np.zeros(2, np.uint64)
         self._socc_all = U0
         self._sking = np.zeros(2, np.int64)
-
-    # -- lifecycle ---------------------------------------------------------
 
     def set_root(self, board: Board) -> None:
         self.depth = 0
@@ -1467,8 +1440,6 @@ class Stack:
                     pc = int(self.pops[k, i, 0])
                     self._sking[pc // 6] = int(self.pops[k, i, 1])
         self.depth -= 1
-
-    # -- materialization ----------------------------------------------------
 
     def _diff_rows(self, k: int, p: int):
         f = int(self.frame[k, p])
@@ -1686,9 +1657,7 @@ class Stack:
         return self.acc[self.depth], self.psqt[self.depth]
 
 
-# ============================================================================
 # Evaluator facade
-# ============================================================================
 
 
 def material_bucket(board: Board) -> int:
@@ -1773,10 +1742,8 @@ class Evaluator:
         return out
 
 
-# ============================================================================
 # Fast full-refresh path (Numba) — used by the differential gates; an
 # independent pure-Python reference follows below.
-# ============================================================================
 
 _ENUM_PSQ_BUF = np.empty(40, np.int32)
 _ENUM_THR_BUF = np.empty(MAX_ACTIVE_THREATS + 8, np.int32)
@@ -1834,9 +1801,7 @@ def evaluate_fresh(w: EvalWeights, board: Board) -> int:
     return _final_scalar(w, int(dot), _psqt_term(w, psqt_nb(w, board), bucket, board.side))
 
 
-# ============================================================================
 # Reference evaluator — independent NumPy path used for kernel parity gates.
-# ============================================================================
 
 
 def refresh_acc_ref(w: EvalWeights, board: Board, persp: int) -> np.ndarray:

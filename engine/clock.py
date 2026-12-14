@@ -1,54 +1,61 @@
-"""Monotonic deadlines and iteration budgets for the reference search.
-
-The Python driver passes an absolute deadline. The compiled driver passes
-a duration so the native clock and Python clock can use different epochs.
-"""
+"""Monotonic search deadlines and the classical and neural time policies."""
 
 from __future__ import annotations
 
 import time
+from bisect import bisect_right
 from collections.abc import Callable
+from dataclasses import dataclass
 
-# Poll mask: the wall clock is sampled once every ``mask + 1`` nodes. A mask of
-# 2047 bounds the work done after the deadline to ~2048 nodes of slack, which the
-# unwind margin below must absorb together with unwind, validation and protocol
-# tails.
 DEFAULT_CHECK_MASK = 2047
-
+DEFAULT_UNWIND_MARGIN_NS = 8_000_000
 DEFAULT_RESERVE_MS = 80.0
-DEFAULT_UNWIND_MARGIN_NS = 8_000_000  # 8 ms for unwind, validation and return
+DEFAULT_PANIC_MS = 3000.0
+MTG_CAP = 38
+MTG_FLOOR = 12
 
-# Game-length model for the 120 s + 0.5 s control: measured arena games run
-# ~173 plies, so a side moves ~86 times over a whole game (~2 s per move of
-# budget on average). The per-move share divides the remaining clock by the
-# remaining-move estimate, clamped to [MTG_FLOOR, MTG_CAP]: the cap keeps the
-# opening and middlegame from being starved by the worst-case horizon (the
-# same shape as the proven constant "moves-to-go" policies), and the floor
-# keeps a sane minimum share once the estimate runs out in a long game.
-EXPECTED_GAME_PLIES = 173
-MTG_CAP = 40
-MTG_FLOOR = 14
+# Each breakpoint lowers the historical 40th percentile of remaining
+# moves by one. The final breakpoint covers positions beyond the ply cap.
+_MOVE_BREAKS = (
+    29,
+    31,
+    33,
+    37,
+    41,
+    46,
+    50,
+    58,
+    66,
+    70,
+    79,
+    168,
+    238,
+    249,
+    253,
+    256,
+    260,
+    263,
+    270,
+    292,
+    381,
+    383,
+    403,
+    406,
+    408,
+    601,
+)
 
-# Below this much wall time the allocation switches to panic pacing: soft
-# stops at a fraction of the incoming increment and the hard wall shrinks to
-# a third of the spendable clock.
-DEFAULT_PANIC_MS = 3_000.0
+
+def estimated_moves_to_go(abs_ply: int) -> int:
+    return MTG_CAP - bisect_right(_MOVE_BREAKS, abs_ply)
 
 
 def now_ns() -> int:
-    """Monotonic wall time in nanoseconds; the only clock the search trusts."""
     return time.monotonic_ns()
 
 
 class Deadline:
-    """Hard stop on monotonic wall time plus an optional node limit.
-
-    ``poll()`` is called once per visited node. Between clock reads the flag
-    alone is consulted, so abort propagation is branch-cheap. ``stop`` is
-    writeable by the driver (e.g. an external abort) and sticky: once set the
-    deadline never reports "continue" again, which is what makes abort replays
-    safe — no search phase can resume after a stop has been observed.
-    """
+    """Poll on a node mask and keep a deadline or node-limit stop sticky."""
 
     __slots__ = (
         "hard_ns",
@@ -110,142 +117,95 @@ class Deadline:
         return self.stop
 
 
-# ---------------------------------------------------------------------------
-# Soft allocation
-# ---------------------------------------------------------------------------
-
-
+@dataclass(frozen=True, slots=True)
 class Allocation:
-    """Budget for one move: soft_ns stops new iterations, hard_ns aborts."""
-
-    __slots__ = ("soft_ns", "hard_ns", "reserve_ms", "estimated_moves")
-
-    def __init__(self, soft_ns: int, hard_ns: int, reserve_ms: float, estimated_moves: int) -> None:
-        self.soft_ns = soft_ns
-        self.hard_ns = hard_ns
-        self.reserve_ms = reserve_ms
-        self.estimated_moves = estimated_moves
+    soft_ns: int
+    hard_ns: int
+    reserve_ms: float
+    estimated_moves: int
 
 
+@dataclass(kw_only=True)
 class TimeAllocator:
-    """Tuned soft allocator informed by clock reserve and game horizon.
+    """Classical baseline with a linear estimate of remaining plies."""
 
-    The allocation is deliberately two-tiered: ``soft_ns`` is the "stop starting
-    new iterations" budget, ``hard_ns`` the unclimbable wall. Between the two,
-    the iterative-deepening driver in ``engine.search`` applies the dynamic
-    signals from the last iteration — best-move stability, score trend, contender
-    separation and best-move node fraction — as multiplicative scales on the
-    soft budget. The hard budget already contains the reserve and the unwind
-    margin, so nothing downstream has to re-derive safety.
-
-    The upcoming increment is *never* assumed to be available for later moves:
-    it contributes to the spendable base at a discounted factor but never to
-    the reserve floor.
-    """
-
-    def __init__(
-        self,
-        *,
-        reserve_ms: float = DEFAULT_RESERVE_MS,
-        unwind_margin_ns: int = DEFAULT_UNWIND_MARGIN_NS,
-        increment_factor: float = 0.75,
-        soft_fraction: float = 0.55,
-        hard_multiplier: float = 4.0,
-        hard_time_fraction: float = 0.35,
-        min_soft_ms: float = 1.0,
-        panic_ms: float = DEFAULT_PANIC_MS,
-    ) -> None:
-        self.reserve_ms = reserve_ms
-        self.unwind_margin_ns = unwind_margin_ns
-        self.increment_factor = increment_factor
-        self.soft_fraction = soft_fraction
-        self.hard_multiplier = hard_multiplier
-        self.hard_time_fraction = hard_time_fraction
-        self.min_soft_ms = min_soft_ms
-        self.panic_ms = panic_ms
+    reserve_ms: float = DEFAULT_RESERVE_MS
+    unwind_margin_ns: int = DEFAULT_UNWIND_MARGIN_NS
+    increment_factor: float = 0.75
+    soft_fraction: float = 0.55
+    hard_multiplier: float = 4.0
+    hard_time_fraction: float = 0.35
+    min_soft_ms: float = 1.0
+    panic_ms: float = DEFAULT_PANIC_MS
 
     def estimated_moves_to_go(self, abs_ply: int) -> int:
-        """Remaining own-move estimate under the measured ~173-ply game model.
-
-        ~86 own moves are expected over a whole game, so the raw estimate is
-        ``(EXPECTED_GAME_PLIES - abs_ply) // 2``. It is clamped to
-        [MTG_FLOOR, MTG_CAP]: many games end well before the mean, so the
-        estimate never exceeds 40 moves-to-go (a ~3 s share of a full clock),
-        and never drops below 14 so a long game still spends a real share.
-        """
-        est = (EXPECTED_GAME_PLIES - abs_ply + 1) // 2
-        return max(MTG_FLOOR, min(MTG_CAP, est))
+        return max(14, min(40, (174 - abs_ply) // 2))
 
     def allocate(
-        self,
-        time_left_ms: int,
-        increment_ms: int,
-        abs_ply: int,
-        overhead_ms: float = 0.0,
+        self, time_left_ms: int, increment_ms: int, abs_ply: int, overhead_ms: float = 0.0
     ) -> Allocation:
-        """Compute (soft, hard) budgets for one move under 120 s + 0.5 s play."""
         usable = max(0.0, time_left_ms - self.reserve_ms - overhead_ms)
         moves = self.estimated_moves_to_go(abs_ply)
-        base_ms = usable / moves + increment_ms * self.increment_factor
-        soft_ms = max(self.min_soft_ms, base_ms * self.soft_fraction)
-        hard_ms = min(
-            base_ms * self.hard_multiplier,
-            usable * self.hard_time_fraction if usable > 0 else 0.0,
-        )
-        hard_ms = max(hard_ms, soft_ms * 1.5)
-        # The wall clock is spent before the increment arrives: never let the
-        # hard bound exceed what the clock could actually supply — and the
-        # reserve is a real floor on REMAINING time, not just a deduction in
-        # the budget arithmetic, so the hard wall never commits more than
-        # ``time_left - reserve - overhead``.
-        hard_ms = min(hard_ms, usable)
+        base = usable / moves + increment_ms * self.increment_factor
+        soft = max(self.min_soft_ms, base * self.soft_fraction)
+        hard = min(base * self.hard_multiplier, usable * self.hard_time_fraction)
+        hard = min(usable, max(hard, soft * 1.5))
         if time_left_ms < self.panic_ms:
-            # Panic pacing: soft stops at a fraction of the incoming
-            # increment; the hard wall is a third of the spendable clock.
-            # The increment itself is never counted on before it lands.
-            soft_ms = min(soft_ms, 0.45 * increment_ms)
-            hard_ms = min(hard_ms, usable * 0.35)
-        # The soft pace never outruns the wall: a first iteration always gets
-        # to attempt completion inside the hard bound.
-        soft_ms = min(soft_ms, hard_ms)
-        return Allocation(
-            int(soft_ms * 1_000_000),
-            int(hard_ms * 1_000_000),
-            self.reserve_ms,
-            moves,
-        )
+            soft = min(soft, 0.45 * increment_ms)
+            hard = min(hard, usable * 0.35)
+        return Allocation(int(min(soft, hard) * 1e6), int(hard * 1e6), self.reserve_ms, moves)
 
 
+@dataclass(kw_only=True)
+class SoftAllocator:
+    """Neural policy using measured horizons and an explicit unwind reserve."""
+
+    reserve_ms: float = 100.0
+    unwind_margin_ns: int = DEFAULT_UNWIND_MARGIN_NS
+    soft_fraction: float = 0.90
+    hard_multiplier: float = 2.0
+    hard_time_fraction: float = 0.28
+    min_soft_ms: float = 1.0
+    panic_ms: float = DEFAULT_PANIC_MS
+
+    def estimated_moves_to_go(self, abs_ply: int) -> int:
+        return estimated_moves_to_go(abs_ply)
+
+    def allocate(
+        self, time_left_ms: int, increment_ms: int, abs_ply: int, overhead_ms: float = 0.0
+    ) -> Allocation:
+        usable = max(0.0, time_left_ms - self.reserve_ms - overhead_ms)
+        spendable = max(0.0, usable - self.unwind_margin_ns / 1e6)
+        moves = self.estimated_moves_to_go(abs_ply)
+        share = usable / moves
+        soft = max(self.min_soft_ms, share * self.soft_fraction)
+        hard = min(share * self.hard_multiplier, usable * self.hard_time_fraction)
+        hard = max(hard, 5.0, soft * 1.15)
+        if time_left_ms < self.panic_ms:
+            # The increment can cap spending but only arrives after this move.
+            cap = min(0.40 * usable, 0.45 * increment_ms) if increment_ms > 0 else 0.40 * usable
+            soft = min(soft, max(self.min_soft_ms, cap))
+            hard = min(hard, max(5.0, usable * 0.55))
+        hard = min(hard, spendable)
+        return Allocation(int(min(soft, hard) * 1e6), int(hard * 1e6), self.reserve_ms, moves)
+
+
+@dataclass(kw_only=True)
 class IterationScaler:
-    """Dynamic per-iteration soft-budget scaling.
+    """Adjust the next soft budget using only a completed search iteration."""
 
-    Multipliers are fixed-point percentages so the same policy can be tuned and
-    shipped verbatim. Inputs come from the *completed* iteration only — an
-    aborted iteration never feeds the controller.
-    """
-
-    def __init__(
-        self,
-        *,
-        stable_new_x100: int = 135,
-        stable3_x100: int = 85,
-        stable6_x100: int = 70,
-        falling_drop_cp: int = 30,
-        falling_x100: int = 135,
-        effort_lo_x100: int = 50,
-        effort_hi_x100: int = 150,
-        separation_floor_cp: int = 15,
-        separation_x100: int = 115,
-    ) -> None:
-        self.stable_new_x100 = stable_new_x100
-        self.stable3_x100 = stable3_x100
-        self.stable6_x100 = stable6_x100
-        self.falling_drop_cp = falling_drop_cp
-        self.falling_x100 = falling_x100
-        self.effort_lo_x100 = effort_lo_x100
-        self.effort_hi_x100 = effort_hi_x100
-        self.separation_floor_cp = separation_floor_cp
-        self.separation_x100 = separation_x100
+    stable_new_x100: int = 135
+    stable3_x100: int = 85
+    stable6_x100: int = 70
+    falling_drop_cp: int = 30
+    falling_x100: int = 135
+    rising_cp: int = 40
+    rising_x100: int = 100
+    effort_lo_x100: int = 50
+    effort_hi_x100: int = 150
+    separation_floor_cp: int = 15
+    separation_x100: int = 115
+    scale_cap_x100: int | None = None
 
     def scale(
         self,
@@ -266,6 +226,8 @@ class IterationScaler:
             s = self.stable3_x100 / 100.0
         if depth >= 6 and score_drop_cp >= self.falling_drop_cp:
             s *= self.falling_x100 / 100.0
+        elif depth >= 8 and score_drop_cp <= -self.rising_cp:
+            s *= self.rising_x100 / 100.0
         if depth >= 8 and best_move_node_fraction is not None and best_move_node_fraction > 0.0:
             frac = min(1.0, best_move_node_fraction)
             effort = 2.0 * (1.0 - frac) + 0.4
@@ -275,16 +237,21 @@ class IterationScaler:
             )
         if contender_gap_cp is not None and contender_gap_cp < self.separation_floor_cp:
             s *= self.separation_x100 / 100.0
-        return s
+        return s if self.scale_cap_x100 is None else min(s, self.scale_cap_x100 / 100.0)
+
+
+@dataclass(kw_only=True)
+class SoftScaler(IterationScaler):
+    stable_new_x100: int = 145
+    falling_drop_cp: int = 25
+    falling_x100: int = 130
+    rising_x100: int = 92
+    effort_lo_x100: int = 70
+    scale_cap_x100: int = 180
 
 
 def measure_unwind_ns(unwind_once: Callable[[], None], reps: int = 64) -> int:
-    """Measure a real unwind/validation tail; feeds the margin, not a guess.
-
-    The shipped margin stays the conservative constant above; this exists so
-    the margin is *measured* against the real stack on the target instead of
-    asserted. Returns the worst observed per-call cost in nanoseconds.
-    """
+    """Return the longest observed unwind time after one warm-up call."""
     unwind_once()  # warm
     worst = 0
     for _ in range(reps):
@@ -295,10 +262,6 @@ def measure_unwind_ns(unwind_once: Callable[[], None], reps: int = 64) -> int:
             worst = dt
     return worst
 
-
-# ---------------------------------------------------------------------------
-# Compiled-path clock bridge
-# ---------------------------------------------------------------------------
 
 _objmode_clock = None
 
@@ -330,3 +293,14 @@ def validate_bridge(tolerance_ns: int = 5_000_000) -> bool:
     bridged = int(clock())
     after = time.monotonic_ns()
     return before <= bridged <= after and (after - before) <= tolerance_ns
+
+
+def hard_deadline_ns(
+    alloc_hard_ns: int,
+    *,
+    now: Callable[[], int] | None = None,
+    unwind_margin_ns: int = DEFAULT_UNWIND_MARGIN_NS,
+) -> int:
+    """Absolute monotonic deadline. Increment is not added here."""
+    clock = now or time.monotonic_ns
+    return int(clock()) + max(0, int(alloc_hard_ns) - int(unwind_margin_ns))

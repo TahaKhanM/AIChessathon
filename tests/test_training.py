@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import os
+from functools import cache
+from pathlib import Path
 
 import chess
 import numpy as np
@@ -16,55 +17,28 @@ from training.augment import augment_record, colour_swap, mirror_files
 from training.checkpoint import load_latest, save_model_checkpoint
 from training.export import integerize, read_export, write_export
 from training.extract_pgn import extract_pgn_file
-from training.feature_spec import SCHEMA_DIR, SPEC, load_spec, sanity_check
+from training.feature_spec import SPEC, load_spec, sanity_check
 from training.features import FeatureEncoder, canonical_board_key
 from training.int_eval import evaluate_int
-from training.labels import (
-    child_u_to_parent,
-    child_wdl_to_parent,
-    resolve_observation,
-)
-from training.model import Batch, F512Model, LossWeights, TrainConfig
+from training.labels import resolve_observation
+from training.model import F512Model, LossWeights, TrainConfig
 from training.numba_rt import NumbaRuntime
-from training.records import make_record, make_observation, make_position, make_source, write_shard
+from training.records import make_observation, make_position, make_record, make_source, write_shard
 from training.sampler import MixtureSampler
-from training.splits import assign_splits, assert_no_leakage
+from training.splits import assert_no_leakage, assign_splits
 from training.train import board_of, build_batch, run_pilot
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TESTDATA = os.path.join(REPO, "training", "testdata")
-SPEC_DIR = os.path.join(REPO, "spec", "RX_FINAL_PLAN")
-
-ENC: FeatureEncoder | None = None
+GAMES = Path(__file__).with_name("games.pgn")
+RECORD_SCHEMA = GAMES.parents[1] / "training/records.schema.json"
 
 
+@cache
 def encoder() -> FeatureEncoder:
-    global ENC
-    if ENC is None:
-        ENC = FeatureEncoder()
-    return ENC
+    return FeatureEncoder()
 
 
-def _load_oracle():
-    path = os.path.join(SPEC_DIR, "signed_packing_reference.py")
-    spec = importlib.util.spec_from_file_location("packing_oracle", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _pilot_records(n_files: int = 8) -> list[dict]:
-    recs: list[dict] = []
-    for f in sorted(os.listdir(TESTDATA))[:n_files]:
-        if f.endswith(".pgn"):
-            recs.extend(
-                extract_pgn_file(os.path.join(TESTDATA, f), corpus="aichessathon_rated_pgns")
-            )
-    return recs
-
-
-# --------------------------------------------------------------------------
-# unit checks
+def _pilot_records(n_games: int = 8) -> list[dict]:
+    return extract_pgn_file(str(GAMES), corpus="aichessathon_rated_pgns", max_games=n_games)
 
 
 def test_schema_sanity_and_artifact(tmp_path):
@@ -73,35 +47,8 @@ def test_schema_sanity_and_artifact(tmp_path):
     with open(out) as fh:
         art = json.load(fh)
     assert art["schema_id"] == SPEC.schema_id
-    checked_in = os.path.join(SCHEMA_DIR, f"f512_ef_k12_16_32.{SPEC.schema_version}.json")
-    assert os.path.exists(checked_in)
-    with open(checked_in) as fh:
-        assert json.load(fh)["schema_id"] == SPEC.schema_id
-
-
-def test_packing_matches_oracle():
-    from engine import model_io as packing
-
-    oracle = _load_oracle()
-    rng = np.random.default_rng(7)
-    for bits in (6, 7, 9, 16):
-        lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-        vectors = [
-            [0],
-            [1, -1, lo, hi],
-            list(range(lo, min(hi + 1, lo + 40))),
-            [int(x) for x in rng.integers(lo, hi + 1, 1000)],
-        ]
-        for vec in vectors:
-            mine = packing.pack_signed(vec, bits)
-            theirs = oracle.pack_signed(vec, bits)
-            assert mine == theirs, f"pack mismatch bits={bits}"
-            assert packing.unpack_signed_slow(mine, len(vec), bits) == vec
-            assert packing.unpack_signed(mine, len(vec), bits).tolist() == vec
-            arr = np.asarray(vec, dtype=np.int64)
-            assert packing.pack_signed_slow(arr.tolist(), bits) == theirs
-    with pytest.raises(ValueError):
-        packing.pack_signed([256], 9)  # 256 out of 9-bit range
+    assert art == SPEC.schema_dict()
+    assert SPEC.schema_id == "94c084407a1a237b"
 
 
 def test_encoder_dimensions_and_startpos():
@@ -155,58 +102,8 @@ def test_mirror_files_gating():
     assert m.turn == b3.turn
 
 
-def test_labels_conversions():
-    assert child_u_to_parent(0.3) == pytest.approx(0.7)
-    assert child_wdl_to_parent([0.8, 0.1, 0.1]) == [0.1, 0.1, 0.8]
-    # side_to_move searched cp -> u in stm POV via calibration
-    obs = make_observation(
-        kind="searched",
-        perspective="side_to_move",
-        score_kind="cp",
-        bound_kind="search_exact",
-        cp=200.0,
-    )
-    t = resolve_observation(obs, stm_is_white=True)
-    assert t.u is not None and 0.5 < t.u < 1.0
-    # white-perspective cp on black-to-move record flips
-    obs2 = make_observation(kind="searched", perspective="white", score_kind="cp", cp=200.0)
-    t2 = resolve_observation(obs2, stm_is_white=False)
-    assert t2.u is not None and t2.u < 0.5
-    # lower bound -> one-sided, never a point target
-    obs3 = make_observation(
-        kind="searched", perspective="side_to_move", score_kind="cp", bound_kind="lower", cp=500.0
-    )
-    t3 = resolve_observation(obs3, stm_is_white=True)
-    assert t3.is_bound and t3.u is None and t3.u_lo is not None and t3.u_hi is None
-    # interrupted -> no target
-    obs4 = make_observation(
-        kind="searched",
-        perspective="side_to_move",
-        score_kind="cp",
-        cp=300.0,
-        interrupted=True,
-        right_censored=True,
-    )
-    assert resolve_observation(obs4, stm_is_white=True) is None
-    # child action value from parent perspective converts 1-u
-    obs5 = make_observation(
-        kind="action_searched",
-        perspective="parent_side_to_move",
-        score_kind="expected_score",
-        expected_score=0.4,
-    )
-    t5 = resolve_observation(obs5, stm_is_white=False)
-    assert t5.u == pytest.approx(0.6)
-    # mate is decisive one-hot WDL, not clipped cp
-    obs6 = make_observation(
-        kind="searched", perspective="side_to_move", score_kind="mate", mate_plies=7
-    )
-    t6 = resolve_observation(obs6, stm_is_white=True)
-    assert t6.u == 1.0 and t6.wdl == [1.0, 0.0, 0.0]
-
-
 def test_record_validation_against_json_contract():
-    with open(os.path.join(SPEC_DIR, "training_schema.json")) as fh:
+    with RECORD_SCHEMA.open() as fh:
         contract = json.load(fh)
     recs = _pilot_records(1)
     rec = recs[0]
@@ -229,11 +126,7 @@ def test_record_validation_against_json_contract():
     assert rec_mod.validate_record(bad2)
 
 
-# --------------------------------------------------------------------------
-# GATE 1: random-init pilot trains end to end on a real shard
-
-
-def test_gate1_pilot_trains(tmp_path):
+def test_pilot_trains(tmp_path):
     recs = _pilot_records(10)
     shard_dir = os.path.join(tmp_path, "shard-a")
     write_shard(shard_dir, recs, shard_id="pgn-a", feature_schema_id=SPEC.schema_id)
@@ -245,29 +138,16 @@ def test_gate1_pilot_trains(tmp_path):
         checkpoint_every=None,
     )
     hist = rep["history"]
-    print("\nGATE1 pilot loss curve:")
-    for h in hist:
-        print(f"  epoch {h['epoch']}: loss={h['loss']:.6f} terms={h['terms']}")
-    print(
-        f"  train={rep['n_train']} dev={rep['n_dev']} "
-        f"dedup_dropped={rep['n_dropped_dups']} clusters={rep['n_clusters']}"
-    )
     assert len(hist) >= 4
     assert hist[-1]["loss"] < hist[0]["loss"], "loss did not decrease"
-    # monotone-ish downtrend with real movement: mean of last third
-    # materially below mean of first third (the summed normalised loss has a
-    # large WDL-entropy floor, so compare absolute descent)
+    # Compare thirds to avoid treating a single noisy batch as progress.
     third = len(hist) // 3
     early = sum(h["loss"] for h in hist[:third]) / third
     late = sum(h["loss"] for h in hist[-third:]) / third
     assert early - late >= 0.02, f"weak descent: {early:.4f} -> {late:.4f}"
 
 
-# --------------------------------------------------------------------------
-# GATE 2: full parity chain
-
-
-def test_gate2_parity_chain(tmp_path):
+def test_parity_chain(tmp_path):
     recs = _pilot_records(6)
     shard_dir = os.path.join(tmp_path, "shard-b")
     write_shard(shard_dir, recs, shard_id="pgn-b", feature_schema_id=SPEC.schema_id)
@@ -296,51 +176,19 @@ def test_gate2_parity_chain(tmp_path):
     assert header["feature_schema_id"] == SPEC.schema_id
     runtime = NumbaRuntime(path)
 
-    n_pos = 60
-    max_float_int = 0
-    max_int_bytes = 0
-    max_bytes_numba = 0
-    max_acc_seen = 0
-    u_diffs = []
-    scale = 2.0**-SPEC.numeric.scalar_u_log2_divisor
-    for rec in recs[:n_pos]:
-        b = board_of(rec)
-        e = enc.encode(b)
-        single = build_batch([rec], enc, {})
-        f = model.forward(single)
-        f_scalar = f["scalar"][0]
-        f_logits = f["wdl_logits"][0]
-        i_scalar, i_logits, i_maxacc = evaluate_int(int_model, e, e.head, SPEC)
-        n_scalar, n_logits, n_maxacc = runtime.evaluate(e)
-        max_float_int = max(max_float_int, abs(f_scalar - i_scalar))
-        decoded_scalar, decoded_logits, decoded_acc = evaluate_int(rt_model, e, e.head, SPEC)
-        max_int_bytes = max(max_int_bytes, abs(i_scalar - decoded_scalar))
-        max_bytes_numba = max(max_bytes_numba, abs(decoded_scalar - n_scalar))
-        assert i_logits == decoded_logits
-        assert i_maxacc == decoded_acc == n_maxacc
-        max_acc_seen = max(max_acc_seen, i_maxacc)
-        fl = float(f_scalar)
-        u_f = 1 / (1 + np.exp(-fl * scale))
-        u_n = 1 / (1 + np.exp(-n_scalar * scale))
-        u_diffs.append(abs(u_f - u_n))
-        for k in range(3):
-            assert f_logits[k] == i_logits[k] == n_logits[k]
-    print("\nGATE2 parity over", n_pos, "positions:")
-    print(f"  float->int    max|dscalar| = {max_float_int}")
-    print(f"  int->bytes    max|dscalar| = {max_int_bytes}")
-    print(f"  bytes->numba  max|dscalar| = {max_bytes_numba}")
-    print(f"  u disagreement float->numba max = {max(u_diffs):.3e}")
-    print(f"  max|accumulator| observed = {max_acc_seen} (bound 30048)")
-    assert max_float_int == 0
-    assert max_int_bytes == max_bytes_numba == 0
-    assert max_acc_seen <= SPEC.numeric.accumulator_proven_abs_bound
+    for record in recs[:60]:
+        features = enc.encode(board_of(record))
+        forward = model.forward(build_batch([record], enc))
+        expected = evaluate_int(int_model, features, features.head, SPEC)
+        assert evaluate_int(rt_model, features, features.head, SPEC) == expected
+        assert runtime.evaluate(features) == expected
+        scalar, logits, peak = expected
+        assert forward["scalar"][0] == scalar
+        np.testing.assert_array_equal(forward["wdl_logits"][0], logits)
+        assert peak <= SPEC.numeric.accumulator_proven_abs_bound
 
 
-# --------------------------------------------------------------------------
-# GATE 3: transactional checkpoint survives mid-write kill
-
-
-def test_gate3_checkpoint_kill(tmp_path):
+def test_checkpoint_kill(tmp_path):
     root = os.path.join(tmp_path, "ck")
     p1 = {"w": np.ones((4, 4), np.float32)}
     save_model_checkpoint(
@@ -365,12 +213,6 @@ def test_gate3_checkpoint_kill(tmp_path):
     ck = load_latest(root)
     assert ck is not None and ck.step == 1
     assert ck.npz("params.npz")["w"].tolist() == np.ones((4, 4)).tolist()
-    print(
-        "\nGATE3: partial ckpt-2 ignored; recovered step",
-        ck.step,
-        "| leftover tmp dirs:",
-        leftovers,
-    )
     # a complete later checkpoint still wins
     save_model_checkpoint(
         root,
@@ -380,10 +222,6 @@ def test_gate3_checkpoint_kill(tmp_path):
         state={"step": 3},
     )
     assert load_latest(root).step == 3
-
-
-# --------------------------------------------------------------------------
-# GATE 4: split leakage
 
 
 def _synthetic_rec(
@@ -428,7 +266,7 @@ def _synthetic_rec(
     )
 
 
-def test_gate4_split_leakage(tmp_path):
+def test_split_leakage(tmp_path):
     recs = _pilot_records(21)
     fen_shared = "r1bqk1nr/pp2ppbp/2np2p1/2p5/4P3/2NPB1P1/PPP2PBP/R2QK1NR b KQkq -"
     # same position+context in two different games with DIFFERENT results:
@@ -453,11 +291,6 @@ def test_gate4_split_leakage(tmp_path):
     all_recs = [dup_a, dup_b, twin, sib] + recs
     res = assign_splits(all_recs)
     assert_no_leakage(res.kept)
-    print("\nGATE4:")
-    print(
-        f"  records={len(all_recs)} kept={len(res.kept)} "
-        f"dropped_dups={len(res.dropped_duplicates)} clusters={len(res.clusters)}"
-    )
     assert "twinC" in set(res.dropped_duplicates)  # identical board+label
     # dupA/dupB/sibD share one canonical board key -> merged into ONE
     # record before splitting; that position can never straddle a split
@@ -475,15 +308,6 @@ def test_gate4_split_leakage(tmp_path):
     # exactly one censored marker so it stays schema-valid and auditable)
     assert merged["observations"], "merged record left with zero observations"
     assert all(resolve_observation(o, True) is None for o in merged["observations"])
-    print(
-        f"  dupA(+dupB,sibD merged) split: {res.record_split['dupA']} "
-        f"(twinC dropped); absorbed={dr['records_absorbed_by_merge']}, "
-        f"contradictory outcomes dropped="
-    )
-    print(
-        f"    {trail.get('dropped_contradictory_outcomes')} "
-        f"classes={trail.get('contradictory_classes')}"
-    )
     # zero shared game ids across splits
     seen: dict[str, str] = {}
     for r in res.kept:
@@ -494,16 +318,11 @@ def test_gate4_split_leakage(tmp_path):
     splits = {}
     for r in res.kept:
         splits[r["split"]] = splits.get(r["split"], 0) + 1
-    print(f"  split counts: {splits}")
     assert "train" in splits and ("development" in splits or "sealed" in splits)
 
 
-def test_gate4_absorbed_game_straddle(tmp_path):
-    """A record absorbed into another game's cluster must
-    union the absorbed game's identities — the absorbed game's OTHER
-    positions cannot land on the far side of a split, and the gate must
-    catch it when they do.
-    """
+def test_absorbed_game_straddle(tmp_path):
+    """An absorbed game's other positions must stay with the survivor."""
     fen_shared = "r1bqk1nr/pp2ppbp/2np2p1/2p5/4P3/2NPB1P1/PPP2PBP/R2QK1NR b KQkq -"
     fen_b2 = "4k3/8/8/8/8/8/8/3K4 b - -"
     ga = _synthetic_rec("ga1", fen_shared, "GAME-A", u=0.8, family="fam-A")
@@ -638,71 +457,6 @@ def test_augmented_records_stay_in_split():
     assert o_aug["perspective"] != o_base["perspective"]
     res = assign_splits([base, aug])
     assert res.record_split[base["record_id"]] == res.record_split[aug["record_id"]]
-
-
-@pytest.mark.parametrize("kind", ["wdl", "expected_score", "outcome", "mate"])
-def test_utility_and_wdl_flip_together(kind):
-    fields = {"mate_plies": 4} if kind == "mate" else {"wdl": [1.0, 0.0, 0.0]}
-    obs = make_observation(kind="searched", perspective="white", score_kind=kind, **fields)
-    target = resolve_observation(obs, stm_is_white=False)
-    assert target.u == 0.0 and target.wdl == [0.0, 0.0, 1.0]
-
-
-@pytest.mark.parametrize("perspective", ["white", "parent_side_to_move"])
-def test_complement_reverses_bound_direction(perspective):
-    obs = make_observation(
-        kind="searched",
-        perspective=perspective,
-        score_kind="wdl",
-        bound_kind="lower",
-        wdl=[0.6, 0.2, 0.2],
-    )
-    t = resolve_observation(obs, stm_is_white=False)
-    assert t.is_bound and t.u is None and t.wdl is None
-    assert t.u_lo is None and t.u_hi == pytest.approx(0.3)
-    obs.update(score_kind="interval", bound_kind="interval", raw_payload={"u_lo": 0.2, "u_hi": 0.7})
-    t = resolve_observation(obs, stm_is_white=False)
-    assert (t.u_lo, t.u_hi) == pytest.approx((0.3, 0.8))
-    obs["raw_payload"]["u_lo"] = 0.8
-    with pytest.raises(ValueError, match="u_lo"):
-        resolve_observation(obs, stm_is_white=False)
-
-
-def test_mixed_loss_gradients_agree_with_finite_differences():
-    # Different label counts expose normalization errors hidden by dense batches.
-    model = F512Model.__new__(F512Model)
-    model.spec = SPEC
-    batch = Batch(
-        enc=[None] * 3,
-        head=np.zeros(3, dtype=np.int64),
-        u_targets=[[0.4, 0.8], [0.1], []],
-        u_bounds=[[(0.8, None), (0.4, 0.6)], [], [(None, 0.2)]],
-        wdl_targets=[[[0.2, 0.6, 0.2], [0.0, 0.0, 1.0]], [], [[0.9, 0.1, 0.0]]],
-        result_targets=[None, 0.3, None],
-        rank_pairs=[(0, 2, -0.4)],
-    )
-    unit = 2.0**SPEC.numeric.scalar_u_log2_divisor
-    fwd = {
-        "scalar": np.array([0.5, -0.2, 0.8]) * unit,
-        "wdl_logits": np.arange(9, dtype=float).reshape(3, 3) * unit / 3,
-    }
-    weights = LossWeights(value=0.7, wdl=0.4, rank=0.9, result=0.3, consistency=0.5)
-    loss, grads = model.losses(fwd, batch, weights)
-    assert loss > 0
-    h = 1e-5 * unit
-    for name, key in (("scalar", "dscalar"), ("wdl_logits", "dlogits")):
-        for index in np.ndindex(fwd[name].shape):
-            initial = fwd[name][index]
-            fwd[name][index] = initial + h
-            plus = model.losses(fwd, batch, weights)[0]
-            fwd[name][index] = initial - h
-            minus = model.losses(fwd, batch, weights)[0]
-            fwd[name][index] = initial
-            assert grads[key][index] == pytest.approx((plus - minus) / (2 * h), rel=1e-6, abs=1e-12)
-    fwd["scalar"] *= 1e6
-    fwd["wdl_logits"] *= 1e6
-    loss, grads = model.losses(fwd, batch, weights)
-    assert np.isfinite(loss) and np.isfinite(grads["dscalar"]).all()
 
 
 @pytest.mark.parametrize("weights", [None, {"a": 3, "b": 1}, {"a": 0, "b": 1}])

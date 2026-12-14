@@ -1,33 +1,17 @@
-"""End-to-end integration tests for the F512 agent.
-
-Covers the full path ``get_move(fen, time_left_ms) -> UCI``: FEN parse,
-legal fallback before expensive work, observed-history reconciliation with
-the unknown-prefix marker, the book/TB eligibility gate, bounded ID-PVS +
-qsearch over the real F512-EF evaluator, abort-safe iteration commit, and
-the final legality recheck. Terminal cases are cross-checked against python-chess.
-
-Random weights are generated deterministically; nothing here asserts move
-quality — only legality, safety and contract behaviour.
-"""
+"""F512 adapter and history recovery with seeded random weights."""
 
 from __future__ import annotations
-
-import sys
-from pathlib import Path
 
 import chess
 import numpy as np
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from engine import agent_rx, model_io  # noqa: E402
-from engine.board import Board, move_to_uci  # noqa: E402
-from engine.evaluate import EvalWeights, evaluate_fresh  # noqa: E402
-from engine.movegen import generate_legal, legal_uci  # noqa: E402
-from engine.search import SearchResult  # noqa: E402
-from engine.state import GameState, referee_terminal  # noqa: E402
+from engine import agent_rx, model_io
+from engine.board import Board, move_to_uci
+from engine.evaluate import EvalWeights, evaluate_fresh
+from engine.movegen import generate_legal, legal_uci
+from engine.search import SearchResult
+from engine.state import GameState, referee_terminal
 
 STARTPOS = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 EP_FEN = "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2"
@@ -73,9 +57,7 @@ def agent(weights, monkeypatch):
     ag.state = None
 
 
-# ---------------------------------------------------------------------------
 # Model <-> weights round-trip
-# ---------------------------------------------------------------------------
 
 
 def test_model_roundtrip_parity(weights):
@@ -132,9 +114,7 @@ def test_evaluator_is_the_value_fn(agent):
     assert isinstance(ag.evaluator, agent_rx.Evaluator)
 
 
-# ---------------------------------------------------------------------------
 # get_move: legality battery
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -184,9 +164,7 @@ def test_get_move_malformed_fen(agent):
     assert "fallback:fen_parse" in reasons
 
 
-# ---------------------------------------------------------------------------
 # History reconciliation
-# ---------------------------------------------------------------------------
 
 
 def _opp_reply(board: Board) -> int:
@@ -240,9 +218,7 @@ def test_unmatched_observation_resets_and_reports(agent):
     assert any(d.get("event") == "history_discontinuity" for d in diags)
 
 
-# ---------------------------------------------------------------------------
 # Root eligibility gate (book/TB contract)
-# ---------------------------------------------------------------------------
 
 
 def test_root_gate_hit_returns_stored_move(agent):
@@ -298,9 +274,7 @@ def test_root_gate_ineligible_after_move_20(agent):
     assert any(d.get("book") == "ineligible" for d in diags)
 
 
-# ---------------------------------------------------------------------------
 # Abort safety / clocks
-# ---------------------------------------------------------------------------
 
 
 def test_zero_clock_returns_legal_instantly(agent):
@@ -457,9 +431,7 @@ def test_evaluator_fault_degrades_to_simple_eval(agent, monkeypatch):
     assert any(d.get("reason") == "fallback:evaluator_fault" for d in diags)
 
 
-# ---------------------------------------------------------------------------
 # Terminal agreement with the referee ordering
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(

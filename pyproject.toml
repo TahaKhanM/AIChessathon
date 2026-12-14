@@ -9,7 +9,7 @@ description = "Resource-constrained chess search with exact integer evaluation"
 requires-python = ">=3.12,<3.13"
 readme = "README.md"
 license = "GPL-3.0-or-later"
-license-files = ["LICENSE", "LICENSES/Stockfish-AUTHORS.txt"]
+license-files = ["LICENSE", "assets/Stockfish-AUTHORS.txt"]
 dependencies = ["chess==1.11.2", "numpy==2.5.2", "numba==0.67.0"]
 
 [project.optional-dependencies]
@@ -20,9 +20,6 @@ py-modules = ["agent"]
 
 [tool.setuptools.packages.find]
 include = ["engine*"]
-
-[tool.setuptools.package-data]
-"engine.clock_b" = ["horizon_table.json"]
 
 [tool.ruff]
 target-version = "py312"

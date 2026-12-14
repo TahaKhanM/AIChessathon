@@ -90,7 +90,7 @@ def dedup_records(records: list[dict]) -> tuple[list[dict], dict, list[str]]:
         seen_sig[sig] = r
         uniq.append(r)
 
-    # ---- pass 1: canonical board-key merge -----------------------------
+    # ---- pass 1: canonical board-key merge
     fams_in: dict[str, int] = {}
     keys_in: dict[str, set] = {}
     for r in records:

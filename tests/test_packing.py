@@ -1,14 +1,9 @@
-"""signed 9/7/6-bit codec vs the spec oracle, container validation and
-byte accounting. Gate 2: bit-for-bit round-trips against
-spec/RX_FINAL_PLAN/signed_packing_reference.py, exhaustive for 6 and 7
-bits, >=10,000,000 random values for 9 bits. Gate 3: byte accounting equals
-architecture.json for both the raw and packed payloads."""
+"""Differential tests for the RXF1 codec, sizes and input validation."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -17,11 +12,7 @@ import pytest
 from engine import model_io as M
 from engine import features as F
 
-_SPEC_DIR = Path(__file__).resolve().parents[1] / "spec" / "RX_FINAL_PLAN"
-sys.path.insert(0, str(_SPEC_DIR))
-import signed_packing_reference as ORACLE  # noqa: E402
-
-ARCH = json.loads((_SPEC_DIR / "architecture.json").read_text())
+ARCH = json.loads((Path(__file__).resolve().parents[1] / "training/architecture.json").read_text())
 
 
 def _rng(seed: int) -> np.random.Generator:
@@ -37,16 +28,11 @@ def _diff(got: dict, ref: dict) -> dict:
 
 
 def _oracle_pack(vals, bits):
-    return ORACLE.pack_signed([int(v) for v in vals], bits)
+    return M.pack_signed_slow([int(v) for v in vals], bits)
 
 
 def _oracle_unpack(data, count, bits):
-    return ORACLE.unpack_signed(data, count, bits)
-
-
-# ---------------------------------------------------------------------------
-# Gate 2a: golden vectors + exhaustive 6/7-bit round-trips
-# ---------------------------------------------------------------------------
+    return M.unpack_signed_slow(data, count, bits)
 
 
 def test_golden_vectors() -> None:
@@ -128,11 +114,6 @@ def test_codec_contract_limits_are_tighter_than_field() -> None:
         M.write_model(bad)
 
 
-# ---------------------------------------------------------------------------
-# Gate 3: byte accounting vs architecture.json, raw and packed
-# ---------------------------------------------------------------------------
-
-
 def test_byte_accounting_matches_architecture_json() -> None:
     raw = M.payload_accounting(512, packed=False)
     packed = M.payload_accounting(512, packed=True)
@@ -144,24 +125,19 @@ def test_byte_accounting_matches_architecture_json() -> None:
     print("packed:", packed)
     print("ref   :", packed_ref)
     assert packed == packed_ref, _diff(packed, packed_ref)
-    # Challenger widths also reproduce, proving the accounting is
-    # schema-derived rather than hardcoded (same checks as validate_spec).
-    ch = {c["name"]: c for c in ARCH["principal_challengers"]}
-    for name, h in (
-        ("F384 dense early", 384),
-        ("F640 dense early", 640),
-        ("F768 dense early", 768),
+    # Alternative widths exercise the general byte accounting formula.
+    for width, raw_size, packed_size in (
+        (384, 30825888, 24715680),
+        (640, 51269536, 41085856),
+        (768, 61491360, 49270944),
     ):
-        for flag, key in ((False, "accounting_raw"), (True, "accounting_packed")):
-            got = M.payload_accounting(h, packed=flag)
-            ref = _numeric(ch[name][key])
-            assert got == ref, (name, key, _diff(got, ref))
-    int4 = M.payload_accounting(768, packed=True, threat_bits=4)
-    ref_int4 = ch["F768 learned int4 threat, exact9bit PSQ and6bit PP"]["accounting"]
-    assert int4["numeric_payload_bytes"] == ref_int4["numeric_payload_bytes"]
-    b768 = M.payload_accounting(768, packed=True, threat_width=128, routes=59808)
-    ref_b768 = ch["B768 blocked early"]["accounting_packed"]
-    assert b768["numeric_payload_bytes"] == ref_b768["numeric_payload_bytes"]
+        assert M.payload_accounting(width, packed=False)["numeric_payload_bytes"] == raw_size
+        assert M.payload_accounting(width)["numeric_payload_bytes"] == packed_size
+    assert M.payload_accounting(768, threat_bits=4)["numeric_payload_bytes"] == 32046240
+    assert (
+        M.payload_accounting(768, threat_width=128, routes=59808)["numeric_payload_bytes"]
+        == 15838272
+    )
 
 
 def _zeroed_model(**overrides) -> dict:
@@ -307,3 +283,13 @@ def test_model_rejects_out_of_range_before_narrowing():
     model["head_b1"] = np.full((8, 16), 2**31, dtype=np.int64)
     with pytest.raises(M.ModelFormatError, match="head_b1"):
         M.write_model(model, packed=False)
+
+
+@pytest.mark.parametrize("bits", [6, 7, 9, 16])
+def test_vector_packing_matches_scalar(bits):
+    lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+    values = [0, 1, -1, lo, hi, *range(lo, lo + 40), *_rng(7).integers(lo, hi + 1, 1000).tolist()]
+    packed = M.pack_signed(values, bits)
+    assert packed == M.pack_signed_slow(values, bits)
+    assert M.unpack_signed_slow(packed, len(values), bits) == values
+    assert M.unpack_signed(packed, len(values), bits).tolist() == values

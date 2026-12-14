@@ -122,10 +122,7 @@ COST_REPLAY_ROW = 350
 COST_REFRESH_COLD = 20000
 COST_REFRESH_WARM = 7000
 
-
-# ---------------------------------------------------------------------------
 # king-normalization frame — mirror of evaluate._frame
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -135,9 +132,7 @@ def n_frame(ksq, p):
     return np.int64((_K12[ksq ^ (56 * p)] << 1) | ((ksq >> 2) & 1))
 
 
-# ---------------------------------------------------------------------------
 # shadow-board lifecycle — mirror of Stack.set_root / push / pop
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -250,9 +245,7 @@ def n_ev_pop(ctx):
     L[X_ST + I_ADEPTH] = k - 1
 
 
-# ---------------------------------------------------------------------------
 # materialization — mirrors Stack._ensure / _apply_diff / _refresh
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)
@@ -523,9 +516,7 @@ def n_ev_materialize(ctx):
     n_ev_ensure(ctx, 1)
 
 
-# ---------------------------------------------------------------------------
 # scalar evaluation — mirror of Evaluator.evaluate and simple_eval
-# ---------------------------------------------------------------------------
 
 
 @njit(cache=True)

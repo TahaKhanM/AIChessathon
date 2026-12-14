@@ -44,9 +44,7 @@ def _far() -> int:
     return time.monotonic_ns() + 600_000_000_000
 
 
-# ---------------------------------------------------------------------------
 # Basic correctness
-# ---------------------------------------------------------------------------
 
 
 def test_search_returns_legal_move() -> None:
@@ -307,9 +305,7 @@ def test_aborted_iteration_never_overwrites_completed_pv() -> None:
     assert res.move != 0
 
 
-# ---------------------------------------------------------------------------
 # Clock
-# ---------------------------------------------------------------------------
 
 
 def test_hard_deadline_is_monotonic() -> None:
@@ -407,11 +403,6 @@ def test_unwind_margin_is_measured() -> None:
     assert 0 < worst < DEFAULT_UNWIND_MARGIN_NS
 
 
-# ---------------------------------------------------------------------------
-# GATE 1 — abort replay, every search phase, >= 10,000 randomized abort points
-# ---------------------------------------------------------------------------
-
-
 ABORT_POSITIONS = [
     START,
     KIWI,
@@ -486,11 +477,6 @@ def test_abort_replay_gate() -> None:
         f"\nabort-replay gate: {aborted_trials} aborts over {trials} trials, "
         f"phase-at-abort histogram={phases}"
     )
-
-
-# ---------------------------------------------------------------------------
-# GATE 2 — terminal adjudication vs external referee, >= 50,000 positions
-# ---------------------------------------------------------------------------
 
 
 def _oracle(cb: chess.Board) -> tuple[str, str] | None:
@@ -647,10 +633,6 @@ def test_terminal_adjudication_gate() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# GATE 4 — TT sweep 64/128/256/512 MiB with real long-game reuse
-# ---------------------------------------------------------------------------
-
 # A real long game (40 plies, verified-legal playout) played move-by-move so
 # later searches reuse entries written during earlier searches.
 LONG_GAME = (
@@ -684,11 +666,6 @@ def test_tt_sweep_gate() -> None:
     # larger tables must retain enough for at least as much reuse on the game
     assert results[512][0] >= results[64][0]
     assert all(v[0] > 0 for v in results.values())
-
-
-# ---------------------------------------------------------------------------
-# GATE 5 — fallback before expensive work, book/TB miss returns to search
-# ---------------------------------------------------------------------------
 
 
 def test_fallback_legal_before_expensive_work() -> None:
