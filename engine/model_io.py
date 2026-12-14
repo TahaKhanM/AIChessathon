@@ -278,6 +278,35 @@ def validate_model(model: dict, meta: dict | None = None) -> None:
             raise ModelFormatError(f"section {name}: coefficient outside [{lo}, {hi}]")
 
 
+def _weight_fields(bias_name: str):
+    # Both evaluators store heads by output. RXF1 stores them by input.
+    fields = {"bias": bias_name, "psq": "psq_w", "thr": "thr_w", "pp": "pp_w"}
+    for name, kind, _, _ in SECTIONS:
+        yield name, fields.get(name, name.removeprefix("head_")), _KIND_RUNTIME[kind]
+
+
+def _transpose_head(name: str, array: np.ndarray) -> np.ndarray:
+    # The second layer is square, so its shape alone cannot tell us to transpose.
+    return array.swapaxes(1, 2) if name.startswith("head_w") else array
+
+
+def model_sections(weights, *, bias_name: str = "bias") -> dict[str, np.ndarray]:
+    """Preserve source widths until write_model checks the coefficient ranges."""
+    return {
+        name: np.ascontiguousarray(_transpose_head(name, getattr(weights, field)))
+        for name, field, _ in _weight_fields(bias_name)
+    }
+
+
+def weight_arrays(model: dict, *, bias_name: str = "bias") -> dict[str, np.ndarray]:
+    """Return validated, contiguous arrays in evaluator order."""
+    validate_model(model)
+    return {
+        field: np.ascontiguousarray(_transpose_head(name, np.asarray(model[name])), dtype=dtype)
+        for name, field, dtype in _weight_fields(bias_name)
+    }
+
+
 def write_model(model: dict, *, packed: bool = True, meta: dict | None = None) -> bytes:
     """Serialize a model in canonical section order."""
     if meta is None:

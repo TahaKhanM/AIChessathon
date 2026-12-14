@@ -15,6 +15,8 @@ import numpy as np
 
 from engine.model_io import (
     FLAG_PACKED,
+    model_sections,
+    weight_arrays,
     payload_accounting,
     read_model,
     write_model,
@@ -75,39 +77,11 @@ def integerize(
 
 
 def int_model_sections(model: IntegerModel) -> dict:
-    """IntegerModel ([out][in] heads) -> model_io section dict ([in][out])."""
-    return {
-        "bias": model.ft_b,
-        "psq": model.psq_w,
-        "thr": model.thr_w,
-        "pp": model.pp_w,
-        "head_w1": np.ascontiguousarray(model.w1.transpose(0, 2, 1)),
-        "head_b1": model.b1,
-        "head_w2": np.ascontiguousarray(model.w2.transpose(0, 2, 1)),
-        "head_b2": model.b2,
-        "head_w3": np.ascontiguousarray(model.w3.transpose(0, 2, 1)),
-        "head_b3": model.b3,
-        "psqt_w": model.psqt_w,
-        "psqt_b": model.psqt_b,
-    }
+    return model_sections(model, bias_name="ft_b")
 
 
 def sections_to_int_model(d: dict) -> IntegerModel:
-    """model_io decoded sections ([in][out]) -> IntegerModel ([out][in])."""
-    return IntegerModel(
-        psq_w=d["psq"],
-        thr_w=d["thr"],
-        pp_w=d["pp"],
-        ft_b=d["bias"],
-        w1=np.ascontiguousarray(d["head_w1"].transpose(0, 2, 1)),
-        b1=d["head_b1"],
-        w2=np.ascontiguousarray(d["head_w2"].transpose(0, 2, 1)),
-        b2=d["head_b2"],
-        w3=np.ascontiguousarray(d["head_w3"].transpose(0, 2, 1)),
-        b3=d["head_b3"],
-        psqt_w=d["psqt_w"],
-        psqt_b=d["psqt_b"],
-    )
+    return IntegerModel(**weight_arrays(d, bias_name="ft_b"))
 
 
 def _numeric_meta(spec: FeatureSpec) -> dict:

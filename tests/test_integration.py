@@ -67,6 +67,11 @@ def test_model_roundtrip_parity(weights):
         board = Board.from_fen(fen)
         assert evaluate_fresh(weights, board) == evaluate_fresh(w2, board)
 
+    # Casting before validation would turn this invalid bias into zero.
+    w2.bias = np.full_like(w2.bias, 65536, dtype=np.int32)
+    with pytest.raises(model_io.ModelFormatError, match="bias"):
+        model_io.write_model(agent_rx.model_dict_from_weights(w2))
+
 
 def test_export_path_and_numpy_wrapper_agree(weights, tmp_path):
     blob = model_io.write_model(agent_rx.model_dict_from_weights(weights, {"seed": 1234}))

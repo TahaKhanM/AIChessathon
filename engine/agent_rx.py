@@ -49,21 +49,7 @@ def model_dict_from_weights(w: EvalWeights, meta: dict | None = None) -> dict:
     }
     if meta:
         merged.update(meta)
-    return {
-        "bias": np.asarray(w.bias, dtype=np.int16),
-        "psq": np.asarray(w.psq_w, dtype=np.int16),
-        "thr": np.asarray(w.thr_w, dtype=np.int8),
-        "pp": np.asarray(w.pp_w, dtype=np.int8),
-        "head_w1": np.ascontiguousarray(w.w1.transpose(0, 2, 1)),
-        "head_b1": np.asarray(w.b1, dtype=np.int32),
-        "head_w2": np.ascontiguousarray(w.w2.transpose(0, 2, 1)),
-        "head_b2": np.asarray(w.b2, dtype=np.int32),
-        "head_w3": np.ascontiguousarray(w.w3.transpose(0, 2, 1)),
-        "head_b3": np.asarray(w.b3, dtype=np.int32),
-        "psqt_w": np.asarray(w.psqt_w, dtype=np.int16),
-        "psqt_b": np.asarray(w.psqt_b, dtype=np.int32),
-        "_meta": merged,
-    }
+    return {**model_io.model_sections(w), "_meta": merged}
 
 
 def load_weights(path: str | Path) -> tuple[EvalWeights, dict]:
