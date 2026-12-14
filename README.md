@@ -9,7 +9,7 @@ The tournament weights and private training data are unavailable. I’ve include
 ## Follow one move
 
 1. [`get_move`](agent.py) takes a FEN position and the remaining time in milliseconds. It uses `python-chess` to validate the position and keeps the legal moves for an independent check before returning.
-2. [`GameState.observe_fen`](engine/state.py) tries each legal reply to the previous move. If exactly one explains the new position, I can keep the known game history for repetition checks. Otherwise the engine treats the earlier history as unknown.
+2. [`GameState.observe_board`](engine/state.py) tries each legal reply to the previous move. If exactly one explains the new position, I can keep the known game history for repetition checks. Otherwise the engine treats the earlier history as unknown.
 3. [`Searcher.search`](engine/search.py) searches one level deeper on each pass. Its `_ab` routine tries the most promising move first, then tests whether another move can beat it. At the depth limit, `_qs` follows captures, promotions and replies to check before accepting a static score.
 4. [`Deadline.poll`](engine/clock.py) can interrupt a pass. The engine undoes the moves on that branch and returns the best move from the last completed depth. If the first pass never finishes, it still has a legal fallback.
 
@@ -38,6 +38,8 @@ Kiwipete took almost 16 times as many nodes as the opening at the same depth. Qu
 I used [`Stack.push` and `Stack.materialize`](engine/evaluate.py) to update the features affected by a move. Each side has 512 running totals for piece placement, threats and pawn pairs. The largest possible magnitude is `2,040 + 32×255 + 256×63 + 120×31 = 30,048`. I store each total in 16 bits and update it in 32 bits to catch overflow before narrowing. [Packing the weights](engine/model_io.py) reduces the numeric payload from 41.0 MB to 32.9 MB.
 
 The [trainer](training/train.py) predicts `P(win) + ½P(draw)` for the player to move. A lower bound of 0.7 for one player becomes an upper bound of 0.3 for the other. [`assign_splits`](training/splits.py) keeps related positions together, even when different games reach the same board.
+
+Training version 3 corrects how mirrored pawn threats share weights. Start a new training run if you have an older checkpoint. Existing RXF1 exports still use the same feature layout.
 
 To load a trained export, call [`engine.agent_rx.init("pilot.rxf1")`](engine/agent_rx.py) before starting the clock. That adapter uses Python search. [`CompiledSearcher`](engine/kernels/driver.py) runs the recursive search in Numba. Run `make test` for the default checks or `make test-deep` for extended move counts and interruption tests.
 

@@ -11,13 +11,11 @@ import json
 import math
 from dataclasses import dataclass, field as data_field
 
+from training.records import SPLITS
+
 
 def canonical_board_key(rec: dict) -> tuple[str, str]:
-    """Canonical BOARD identity of a record: (fen4, variant).
-
-    This is the dedup/overlap key — counters, history flags and labels
-    are *context*, not position identity.
-    """
+    """Ignore move counters and history when grouping transpositions."""
     pos = rec["position"]
     return (pos["fen4"], pos["variant"])
 
@@ -55,15 +53,20 @@ def family_board_overlap(records: list[dict]) -> dict:
     return out
 
 
+def _parent_ids(record: dict) -> list[str]:
+    chain = record["source"].get("derivation_chain", ())
+    parents = {link.get("parent_record_id") for link in [*record["observations"], *chain]}
+    parents.update(parent for link in chain for parent in link.get("parent_ids", ()))
+    return sorted(parent for parent in parents if parent)
+
+
 def _absorbed_sources(record: dict) -> list[dict]:
     source = record["source"]
     fields = ("corpus", "lineage_family", "original_game_id", "original_position_id", "split_group")
     entry = {field: source.get(field) for field in fields}
     entry["record_id"] = record["record_id"]
     chain = source.get("derivation_chain", ())
-    entry["parent_ids"] = [
-        link["parent_record_id"] for link in chain if link.get("parent_record_id")
-    ]
+    entry["parent_ids"] = _parent_ids(record)
     return [entry, *(item for link in chain for item in link.get("absorbed", ()))]
 
 
@@ -90,7 +93,6 @@ def dedup_records(records: list[dict]) -> tuple[list[dict], dict, list[str]]:
         seen_sig[sig] = r
         uniq.append(r)
 
-    # ---- pass 1: canonical board-key merge
     fams_in: dict[str, int] = {}
     keys_in: dict[str, set] = {}
     for r in records:
@@ -99,20 +101,17 @@ def dedup_records(records: list[dict]) -> tuple[list[dict], dict, list[str]]:
     overlap_pre = family_board_overlap(records)
 
     by_key: dict[tuple, dict] = {}
-    order: list[tuple] = []
     absorbed: dict[tuple, list[dict]] = {}
     for r in uniq:
         k = canonical_board_key(r)
         if k not in by_key:
             by_key[k] = r
-            order.append(k)
             absorbed[k] = []
             continue
         absorbed[k].append(r)
 
     kept: list[dict] = []
-    for k in order:
-        rep = by_key[k]
+    for k, rep in by_key.items():
         members = absorbed[k]
         if members:
             rep_sigs = {_obs_signature(o) for o in rep["observations"]}
@@ -143,6 +142,8 @@ def dedup_records(records: list[dict]) -> tuple[list[dict], dict, list[str]]:
                     if t is not None and t.u is not None:
                         classes.add(1 if t.u > 0.6 else -1 if t.u < 0.4 else 0)
                 if len(classes) > 1:
+                    # Dropping a label must preserve the edge to its parent.
+                    merge_step["parent_ids"] = _parent_ids(rep)
                     rep["observations"] = [
                         o for i, o in enumerate(rep["observations"]) if i not in out_i
                     ]
@@ -232,7 +233,7 @@ def assign_splits(
     if fractions is None:
         fractions = {"train": 0.85, "development": 0.10, "sealed": 0.05}
     if (
-        not fractions.keys() <= SPLITS_VALUES
+        not fractions.keys() <= SPLITS
         or any(f < 0 for f in fractions.values())
         or not math.isclose(sum(fractions.values()), 1.0)
     ):
@@ -272,9 +273,8 @@ def assign_splits(
             families[rid].add(family)
             if family_isolated:
                 dsu.union(node, f"family:{family}")
-        for link in r["observations"] + chain:
-            if link.get("parent_record_id"):
-                dsu.union(node, f"rec:{link['parent_record_id']}")
+        for parent in _parent_ids(r):
+            dsu.union(node, f"rec:{parent}")
 
     clusters: dict[str, list[str]] = {}
     for r in kept:
@@ -313,41 +313,30 @@ def assign_splits(
 
 
 def assert_no_leakage(records: list[dict]) -> None:
-    """Hard assertions for the split-leakage gate.
-
-    Checked invariants:
-    * every record has an assigned split;
-    * no ``split_group`` or ``original_game_id`` spans two splits
-      (game/trajectory integrity — the train/dev/test gate) — including
-      the ids of records ABSORBED by the cross-source merge (an absorbed
-      game's leftovers must not land on the other side of the split);
-    * no board+context or ``original_position_id`` spans two splits;
-    * no canonical board key is shared between two declared families
-      (cross-source dedup must have run first);
-    * a record reachable via ``parent_record_id`` links must share its
-      parent's split when both are present.
-    """
+    """Check board, source and parent links, including absorbed records."""
     records = [r for r in records if r.get("split") != "quarantine"]
-    split_of_group: dict[str, str] = {}
-    posctx_split: dict[tuple, str] = {}
+    split_of_group: dict[tuple[str, str], str] = {}
     boardkey_seen: dict[tuple, tuple[str, str]] = {}
     opid_split: dict[str, str] = {}
     split_of_rec: dict[str, str] = {}
     for r in records:
         s = r.get("split")
-        assert s in SPLITS_VALUES, f"{r['record_id']} has no assigned split"
-        split_of_rec[r["record_id"]] = s
-        for field in ("split_group", "original_game_id"):
-            key = r["source"].get(field)
-            if key:
-                prev = split_of_group.setdefault(f"{field}:{key}", s)
-                assert prev == s, f"game/trajectory {key} spans splits {prev}/{s}"
-        pc = board_context_key(r)
-        prev = posctx_split.setdefault(pc, s)
-        assert prev == s, f"near-duplicate position/context spans splits {prev}/{s}"
-        opid = r["source"]["original_position_id"]
-        prev = opid_split.setdefault(opid, s)
-        assert prev == s, f"relabel twin {opid} spans splits {prev}/{s}"
+        assert s in SPLITS, f"{r['record_id']} has no assigned split"
+        for source in _absorbed_sources(r):
+            absorbed = "absorbed " if source.get("record_id") != r["record_id"] else ""
+            for field in ("split_group", "original_game_id"):
+                key = source.get(field)
+                if key:
+                    prev = split_of_group.setdefault((field, key), s)
+                    assert prev == s, f"{absorbed}game/trajectory {key} spans splits {prev}/{s}"
+            opid = source.get("original_position_id")
+            if opid:
+                prev = opid_split.setdefault(opid, s)
+                assert prev == s, f"{absorbed}relabel twin {opid} spans splits {prev}/{s}"
+            for rid in (source.get("record_id"), *source.get("parent_ids", ())):
+                if rid:
+                    prev = split_of_rec.setdefault(rid, s)
+                    assert prev == s, f"{absorbed}parent/child link {rid} spans splits {prev}/{s}"
         bk = canonical_board_key(r)
         fam = r["source"]["lineage_family"]
         prev_bk = boardkey_seen.setdefault(bk, (s, fam))
@@ -356,37 +345,3 @@ def assert_no_leakage(records: list[dict]) -> None:
             f"{prev_bk[1]!r}/{fam!r} — run dedup_records before splitting"
         )
         assert prev_bk[0] == s, f"canonical board key {bk} spans splits {prev_bk[0]}/{s}"
-        # absorbed members inherit the survivor's cluster: their game,
-        # split-group and position ids must all agree with that split —
-        # the straddle case is an absorbed record whose game has records
-        # on BOTH sides of the split boundary.
-        for d in r["source"].get("derivation_chain", []):
-            for a in d.get("absorbed", []):
-                for field in ("split_group", "original_game_id"):
-                    key = a.get(field)
-                    if key:
-                        prev = split_of_group.setdefault(f"{field}:{key}", s)
-                        assert prev == s, f"absorbed game/trajectory {key} spans splits {prev}/{s}"
-                aopid = a.get("original_position_id")
-                if aopid:
-                    prev = opid_split.setdefault(aopid, s)
-                    assert prev == s, f"absorbed relabel twin {aopid} spans splits {prev}/{s}"
-                if a.get("record_id"):
-                    split_of_rec[a["record_id"]] = s
-    # parent/child links must not straddle splits
-    for r in records:
-        s = r["split"]
-        links = [o.get("parent_record_id") for o in r["observations"]]
-        links += [d.get("parent_record_id") for d in r["source"].get("derivation_chain", [])]
-        for link in r["source"].get("derivation_chain", ()):
-            for source in link.get("absorbed", ()):
-                links.extend(source.get("parent_ids", ()))
-        for pr in links:
-            if pr and pr in split_of_rec:
-                assert split_of_rec[pr] == s, (
-                    f"parent/child link {pr} -> {r['record_id']} spans splits "
-                    f"{split_of_rec[pr]}/{s}"
-                )
-
-
-SPLITS_VALUES = {"train", "development", "sealed", "quarantine"}

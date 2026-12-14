@@ -1,25 +1,9 @@
-"""Canonical sparse encoders for F512-EF-K12-16/32, generated from the spec.
+"""Encode F512 features from the side to move, then from the opponent.
 
-Implements, for both perspectives:
-
-* PSQ rows (9,216): ``((bucket*2 + relcolour)*6 + pt)*64 + norm_sq`` where the
-  king bucket comes from the non-uniform K12 map and ``norm_sq`` is the
-  rank-flipped (black perspective), king-side-mirrored square.
-* FullThreats rows (59,808) follow Stockfish@59aae690.
-  occupied-square threat relations, same-side protection included, kings
-  never attacker or target, same-piece-type pairs encoded once
-  (``from < to`` orientation suppressed).
-* Compact pawn pairs (1,488): 96 rel-colour pawn identities on normalised
-  ranks 2..7; unordered pairs on distinct physical squares with file
-  distance <= 1; dense map ordered by ``b*(b-1)//2 + a``.
-
-Each block also emits a factorizer row (coarse equivalence class folded at
-export): PSQ drops bucket+mirror conditioning (768 rows), threats use the
-identity-orientation index (59,808 rows), pawn pairs drop rel-colour
-(372 rows).
-
-Training encodes each position from scratch. The engine updates the same
-features incrementally.
+PSQ uses the king bucket, relative piece colour and normalised square.
+Threats follow Stockfish FullThreats at 59aae690. Pawn pairs share a
+file or adjacent files and use triangular order over 96 pawn identities.
+Factor rows depend only on the stored row ID so export can fold them once.
 """
 
 from __future__ import annotations
@@ -31,107 +15,32 @@ import numpy as np
 
 from training.feature_spec import SPEC, FeatureSpec
 
-# --- square / bitboard helpers
-# Square convention matches both Stockfish and python-chess: A1=0 .. H8=63,
-# sq = rank*8 + file.
-
-FILES = "abcdefgh"
-
-
-def _sq(file_: int, rank: int) -> int:
-    return rank * 8 + file_
-
 
 def _pidx(color: chess.Color) -> int:
-    """Stockfish colour index: WHITE=0, BLACK=1.
-
-    python-chess uses WHITE=True/BLACK=False, the opposite of Stockfish's
-    0/1; every orientation XOR below goes through this.
-    """
+    """Stockfish numbers White as 0. python-chess uses True."""
     return 0 if color == chess.WHITE else 1
 
 
-def _pseudo_attacks(pt: int, sq: int) -> int:
-    """Pseudo-legal attack bitboard on an empty board.
-
-    pt uses python-chess piece types: PAWN=1 .. KING=6.  Pawn attacks here are
-    WHITE-oriented; colour is applied by the caller through square flips, so
-    this function is only used for the non-pawn types and the king.
-    """
-    f, r = sq % 8, sq // 8
-    bb = 0
+def _pseudo_attacks(piece: int, sq: int) -> int:
+    """Empty-board targets for a Stockfish piece code."""
+    pt = piece % 8
+    if pt == chess.PAWN:
+        return chess.BB_PAWN_ATTACKS[piece < 8][sq]
     if pt == chess.KNIGHT:
-        for df, dr in ((1, 2), (2, 1), (-1, 2), (-2, 1), (1, -2), (2, -1), (-1, -2), (-2, -1)):
-            nf, nr = f + df, r + dr
-            if 0 <= nf < 8 and 0 <= nr < 8:
-                bb |= 1 << _sq(nf, nr)
-        return bb
+        return chess.BB_KNIGHT_ATTACKS[sq]
     if pt == chess.KING:
-        for df in (-1, 0, 1):
-            for dr in (-1, 0, 1):
-                if df == 0 and dr == 0:
-                    continue
-                nf, nr = f + df, r + dr
-                if 0 <= nf < 8 and 0 <= nr < 8:
-                    bb |= 1 << _sq(nf, nr)
-        return bb
-    dirs: tuple[tuple[int, int], ...]
+        return chess.BB_KING_ATTACKS[sq]
+    diagonal = chess.BB_DIAG_ATTACKS[sq][0]
+    straight = chess.BB_RANK_ATTACKS[sq][0] | chess.BB_FILE_ATTACKS[sq][0]
     if pt == chess.BISHOP:
-        dirs = ((1, 1), (1, -1), (-1, 1), (-1, -1))
-    elif pt == chess.ROOK:
-        dirs = ((1, 0), (-1, 0), (0, 1), (0, -1))
-    elif pt == chess.QUEEN:
-        dirs = ((1, 1), (1, -1), (-1, 1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1))
-    else:
-        raise ValueError(f"no pseudo attacks for piece type {pt}")
-    for df, dr in dirs:
-        nf, nr = f + df, r + dr
-        while 0 <= nf < 8 and 0 <= nr < 8:
-            bb |= 1 << _sq(nf, nr)
-            nf += df
-            nr += dr
-    return bb
+        return diagonal
+    if pt == chess.ROOK:
+        return straight
+    if pt == chess.QUEEN:
+        return diagonal | straight
+    raise ValueError(f"invalid piece code {piece}")
 
 
-def _pawn_attacks(color: chess.Color, sq: int) -> int:
-    f, r = sq % 8, sq // 8
-    dr = 1 if color == chess.WHITE else -1
-    bb = 0
-    for df in (-1, 1):
-        nf, nr = f + df, r + dr
-        if 0 <= nf < 8 and 0 <= nr < 8:
-            bb |= 1 << _sq(nf, nr)
-    return bb
-
-
-def _slider_attacks(pt: int, sq: int, occupied: int) -> int:
-    """Occupancy-aware attacks for B/R/Q; pseudo attacks for N/K."""
-    if pt in (chess.KNIGHT, chess.KING):
-        return _pseudo_attacks(pt, sq)
-    f, r = sq % 8, sq // 8
-    dirs: tuple[tuple[int, int], ...]
-    if pt == chess.BISHOP:
-        dirs = ((1, 1), (1, -1), (-1, 1), (-1, -1))
-    elif pt == chess.ROOK:
-        dirs = ((1, 0), (-1, 0), (0, 1), (0, -1))
-    elif pt == chess.QUEEN:
-        dirs = ((1, 1), (1, -1), (-1, 1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1))
-    else:
-        raise ValueError(pt)
-    bb = 0
-    for df, dr in dirs:
-        nf, nr = f + df, r + dr
-        while 0 <= nf < 8 and 0 <= nr < 8:
-            t = _sq(nf, nr)
-            bb |= 1 << t
-            if (occupied >> t) & 1:
-                break
-            nf += df
-            nr += dr
-    return bb
-
-
-# --- FullThreats lookup tables (pinned source port)
 # Stockfish piece numbering: W_PAWN=1..W_KING=6, B_PAWN=9..B_KING=14.
 def _sf_piece(color: chess.Color, pt: int) -> int:
     return pt if color == chess.WHITE else pt + 8
@@ -154,26 +63,19 @@ _ORIENT_TBL = tuple(0 if sq % 8 < 4 else 7 for sq in range(64))
 
 
 class _ThreatTables:
-    """LUTs exactly mirroring init_threat_offsets / init_index_luts /
-    index_lut2_array of the pinned full_threats.cpp."""
+    """Stockfish FullThreats offsets and target indices."""
 
     def __init__(self, rows: int) -> None:
         self.rows = rows
         all_pieces = list(range(1, 7)) + list(range(9, 15))
 
-        def pseudo(piece: int, sq: int) -> int:
-            pt = piece % 8  # strip colour bit
-            if pt == chess.PAWN:
-                return _pawn_attacks(piece < 8, sq)
-            return _pseudo_attacks(pt, sq)
-
         # index_lut2[piece][from][to]: rank of `to` among pseudo-attack targets
         lut2 = np.zeros((16, 64, 64), dtype=np.int32)
         for p in all_pieces:
             for frm in range(64):
-                att = pseudo(p, frm)
+                att = _pseudo_attacks(p, frm)
                 for to in range(64):
-                    lut2[p, frm, to] = bin(((1 << to) - 1) & att).count("1")
+                    lut2[p, frm, to] = (((1 << to) - 1) & att).bit_count()
 
         # offsets[piece][from] + helper_offsets[piece]
         offsets = np.zeros((16, 64), dtype=np.int64)
@@ -184,19 +86,14 @@ class _ThreatTables:
             piece_offset = 0
             for frm in range(64):
                 offsets[p, frm] = piece_offset
-                pt = p % 8
-                if pt != chess.PAWN:
-                    piece_offset += bin(pseudo(p, frm)).count("1")
-                elif 8 <= frm <= 55:  # A2..H7 only
-                    piece_offset += bin(pseudo(p, frm)).count("1")
+                if p % 8 != chess.PAWN or 8 <= frm <= 55:
+                    piece_offset += _pseudo_attacks(p, frm).bit_count()
             helper_piece_offset[p] = piece_offset
             helper_cum_offset[p] = cumulative
             cumulative += _NUM_VALID_TARGETS[pt_of(p)] * piece_offset
 
         self.total_dimensions = cumulative
         self.offsets = offsets
-        self.helper_piece_offset = helper_piece_offset
-        self.helper_cum_offset = helper_cum_offset
 
         # index_lut1[attacker][attacked][from<to]
         lut1 = np.full((16, 16, 2), rows, dtype=np.int64)
@@ -229,13 +126,9 @@ class _ThreatTables:
     ) -> int:
         p = _pidx(perspective)
         orientation = _ORIENT_TBL[ksq] ^ (56 * p)
-        fo = frm ^ orientation
-        to_o = to ^ orientation
         swap = 8 * p
-        a = attacker ^ swap
-        d = attacked ^ swap
-        return int(
-            self.lut1[a, d, 1 if fo < to_o else 0] + self.offsets[a, fo] + self.lut2[a, fo, to_o]
+        return self.make_index_unoriented(
+            attacker ^ swap, frm ^ orientation, to ^ orientation, attacked ^ swap
         )
 
     def make_index_unoriented(self, attacker: int, frm: int, to: int, attacked: int) -> int:
@@ -259,44 +152,25 @@ class _ThreatTables:
                 pt = pt_of(a)
                 if pt == chess.PAWN and not (8 <= frm <= 55):
                     continue
-                att = _pawn_attacks(a < 8, frm) if pt == chess.PAWN else _pseudo_attacks(pt, frm)
-                while att:
-                    to = (att & -att).bit_length() - 1
-                    att &= att - 1
+                att = _pseudo_attacks(a, frm)
+                for to in chess.scan_forward(att):
                     for d in all_pieces:
-                        for parity in (0, 1):
-                            idx = int(
-                                self.lut1[a, d, parity]
-                                + self.offsets[a, frm]
-                                + self.lut2[a, frm, to]
-                            )
-                            want = 1 if frm < to else 0
-                            if parity == want and idx < self.rows:
-                                prev = inv.get(idx)
-                                if prev is not None and prev != (a, d, frm, to):
-                                    raise AssertionError(
-                                        f"threat index collision {idx}: {prev} vs {(a, d, frm, to)}"
-                                    )
-                                inv[idx] = (a, d, frm, to)
+                        idx = self.make_index_unoriented(a, frm, to, d)
+                        if idx >= self.rows:
+                            continue
+                        if idx in inv:
+                            raise AssertionError(f"threat index collision {idx}")
+                        inv[idx] = (a, d, frm, to)
         return inv
 
     def build_row_to_fac(self) -> np.ndarray:
-        """row -> canonical-orientation factor row.
-
-        Factor = minimum unoriented index of the same relative relation under
-        the orientation group {identity, file-mirror, rank-flip, 180-rot},
-        considering only transforms under which the relation is encodable
-        (respects the same-type parity exclusion).
-        """
-        inv = self.enumerate_relations()
+        """Share a factor across the encodable reflections of each attack."""
         out = np.arange(self.rows, dtype=np.int64)
-        for idx, (a, d, frm, to) in inv.items():
-            best = self.rows
-            for t in (0, 7, 56, 63):
-                cand = self.make_index_unoriented(a, frm ^ t, to ^ t, d)
-                if cand < best:
-                    best = cand
-            out[idx] = best
+        for idx, (a, d, frm, to) in self.enumerate_relations().items():
+            # A rank flip reverses a pawn's attack direction. The lookup
+            # table is only defined for squares the attacker can reach.
+            flips = (0, 7) if pt_of(a) == chess.PAWN else (0, 7, 56, 63)
+            out[idx] = min(self.make_index_unoriented(a, frm ^ t, to ^ t, d) for t in flips)
         return out
 
 
@@ -305,12 +179,9 @@ def pt_of(sf_piece: int) -> int:
 
 
 # --- pawn-pair dense map
-def _build_pp_maps(spec: FeatureSpec) -> tuple[np.ndarray, dict[tuple[int, int], int], int]:
-    """identity id = relcolour*48 + (norm_rank-1)*8 + file, norm_rank in 1..6.
-
-    Returns (pair_map[b,a] -> dense index or -1, factor_map[(sq_lo,sq_hi)] ->
-    dense index, factor_rows).
-    """
+def _build_pp_maps(spec: FeatureSpec) -> tuple[np.ndarray, dict[tuple[int, int], int], np.ndarray]:
+    """Map pawn identity pairs to rows and each row to a colourless factor."""
+    row_to_fac = np.empty(spec.pawn_pairs.rows, dtype=np.int64)
     pair_map = np.full((96, 96), -1, dtype=np.int32)
     factor_map: dict[tuple[int, int], int] = {}
     next_idx = 0
@@ -324,23 +195,17 @@ def _build_pp_maps(spec: FeatureSpec) -> tuple[np.ndarray, dict[tuple[int, int],
                 continue  # file distance <= 1
             # iteration order is exactly the triangular order b*(b-1)//2 + a
             pair_map[b, a] = next_idx
+            pair = (sa, sb) if sa < sb else (sb, sa)
+            row_to_fac[next_idx] = factor_map.setdefault(pair, len(factor_map))
             next_idx += 1
-            lo, hi = (sa, sb) if sa < sb else (sb, sa)
-            factor_map.setdefault((lo, hi), len(factor_map))
     assert next_idx == spec.pawn_pairs.rows == 1488
     assert len(factor_map) == spec.pawn_pairs.factorizer_rows == 372
-    return pair_map, factor_map, len(factor_map)
+    return pair_map, factor_map, row_to_fac
 
 
 def _build_psq_row_to_fac(spec: FeatureSpec) -> np.ndarray:
     """PSQ row -> factor row: drop the king bucket, keep (rel, pt, nsq)."""
-    out = np.zeros(spec.psq.rows, dtype=np.int64)
-    for r in range(spec.psq.rows):
-        bucket, rem = divmod(r, 768)
-        rel_pt, sq = divmod(rem, 64)
-        rel, pt = divmod(rel_pt, 6)
-        out[r] = (rel * 6 + pt) * 64 + sq
-    return out
+    return np.arange(spec.psq.rows, dtype=np.int64) % spec.psq.factorizer_rows
 
 
 @dataclass
@@ -379,35 +244,29 @@ class FeatureEncoder:
         self.spec = spec
         self.threats = _ThreatTables(spec.threats.rows)
         assert self.threats.total_dimensions == spec.threats.rows == 59808
-        self.pp_map, self.pp_factor_map, _ = _build_pp_maps(spec)
+        self.pp_map, self.pp_factor_map, self.pp_row_to_fac = _build_pp_maps(spec)
         self.king_map = np.asarray(spec.king_bucket_map, dtype=np.int32)
         # row -> factorizer-row maps (pure projections of the stored row id;
         # export folds fac[g(r)] into row r under the same maps)
         self.psq_row_to_fac = _build_psq_row_to_fac(spec)
         self.thr_row_to_fac = self.threats.build_row_to_fac()
-        self.pp_row_to_fac = np.zeros(spec.pawn_pairs.rows, dtype=np.int64)
-        for b in range(96):
-            for a in range(b):
-                idx = self.pp_map[b, a]
-                if idx >= 0:
-                    sa, sb = a % 48, b % 48
-                    lo, hi = (sa, sb) if sa < sb else (sb, sa)
-                    self.pp_row_to_fac[idx] = self.pp_factor_map[(lo, hi)]
 
     def material_head(self, board: chess.Board) -> int:
-        n = bin(board.occupied).count("1")
+        n = board.occupied.bit_count()
         return min(7, max(0, (n - 2) // 4))
 
     def _norm(self, sq: int, perspective: chess.Color, mirror: int) -> int:
         return sq ^ (56 * _pidx(perspective)) ^ mirror
 
     def _king_frame(self, board: chess.Board, perspective: chess.Color) -> tuple[int, int, int]:
-        """Return (mirror_bit, normalized king square, bucket)."""
+        """Return the file mirror mask, king square and bucket."""
         ksq = board.king(perspective)
-        mirror = 7 if (ksq % 8) >= 4 else 0
+        if ksq is None:
+            raise ValueError("F512 encoding requires both kings")
+        mirror = _ORIENT_TBL[ksq]
         nksq = self._norm(ksq, perspective, mirror)
         bucket = int(self.king_map[nksq // 8, nksq % 8])
-        return mirror, nksq, bucket
+        return mirror, ksq, bucket
 
     def encode(self, board: chess.Board) -> Encoded:
         out = []
@@ -422,20 +281,20 @@ class FeatureEncoder:
             threats_fac=(thr_f[0], thr_f[1]),
             pawn_pairs_fac=(pp_f[0], pp_f[1]),
             head=self.material_head(board),
-            piece_count=bin(board.occupied).count("1"),
+            piece_count=board.occupied.bit_count(),
         )
 
     def _encode_perspective(
         self, board: chess.Board, perspective: chess.Color
     ) -> tuple[np.ndarray, ...]:
-        mirror, nksq, bucket = self._king_frame(board, perspective)
-        ksq = board.king(perspective)  # raw square, for threat orientation
+        mirror, ksq, bucket = self._king_frame(board, perspective)
 
         psq_rows: list[int] = []
         pawn_ids: list[int] = []
-        occupied = int(board.occupied)
+        thr_rows: list[int] = []
+        pieces = board.piece_map()
 
-        for sq, piece in board.piece_map().items():
+        for sq, piece in pieces.items():
             pt = piece.piece_type
             rel = 0 if piece.color == perspective else 1
             nsq = self._norm(sq, perspective, mirror)
@@ -445,51 +304,20 @@ class FeatureEncoder:
                 if 1 <= nrank <= 6:  # normalised ranks 2..7 only
                     pawn_ids.append(rel * 48 + (nrank - 1) * 8 + nsq % 8)
 
-        # threats
-        thr_rows: list[int] = []
-        pawn_t = int(board.knights | board.rooks)
-        minor_t = int(board.pawns | board.knights | board.bishops | board.rooks)
-        queen_t = minor_t | int(board.queens)
-
-        for c in (chess.WHITE, chess.BLACK):
-            for frm in chess.SquareSet(board.pawns & board.occupied_co[c]):
-                for to in chess.SquareSet(_pawn_attacks(c, frm) & pawn_t):
-                    attacked = board.piece_at(to)
-                    assert attacked is not None
-                    idx = self.threats.make_index(
-                        perspective,
-                        _sf_piece(c, chess.PAWN),
-                        frm,
-                        to,
-                        _sf_piece(attacked.color, attacked.piece_type),
-                        ksq,
-                    )
-                    if idx < self.spec.threats.rows:
-                        thr_rows.append(idx)
-
-        for c in (chess.WHITE, chess.BLACK):
-            for pt in (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN):
-                bb = int(board.pieces(pt, c))
-                targets = queen_t if pt in (chess.KNIGHT, chess.QUEEN) else minor_t
-                while bb:
-                    frm = (bb & -bb).bit_length() - 1
-                    bb &= bb - 1
-                    att = _slider_attacks(pt, frm, occupied) & targets
-                    while att:
-                        to = (att & -att).bit_length() - 1
-                        att &= att - 1
-                        attacked = board.piece_at(to)
-                        assert attacked is not None
-                        idx = self.threats.make_index(
-                            perspective,
-                            _sf_piece(c, pt),
-                            frm,
-                            to,
-                            _sf_piece(attacked.color, attacked.piece_type),
-                            ksq,
-                        )
-                        if idx < self.spec.threats.rows:
-                            thr_rows.append(idx)
+            if pt == chess.KING:
+                continue
+            for to in chess.scan_forward(board.attacks_mask(sq) & board.occupied):
+                target = pieces[to]
+                idx = self.threats.make_index(
+                    perspective,
+                    _sf_piece(piece.color, pt),
+                    sq,
+                    to,
+                    _sf_piece(target.color, target.piece_type),
+                    ksq,
+                )
+                if idx < self.spec.threats.rows:
+                    thr_rows.append(idx)
 
         # pawn pairs
         pp_rows: list[int] = []
@@ -525,8 +353,7 @@ def canonical_board_key(board: chess.Board) -> str:
 
 
 def legal_context_key(board: chess.Board, history_complete: bool, unknown_prefix: bool) -> str:
-    """Value-context identity: counters/history state, kept separate from the
-    geometric board key per spec section 9."""
+    """Extend a board key with move counters and history availability."""
     return "|".join(
         (
             canonical_board_key(board),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from collections import Counter
 
 import chess
 import numpy as np
@@ -25,16 +26,10 @@ def board_of(rec: dict) -> chess.Board:
     hm = pos.get("halfmove_clock")
     fm = pos.get("fullmove_number")
     fen = pos["fen4"] + f" {hm if hm is not None else 0} {fm if fm is not None else 1}"
-    # Parsing a Chess960 position as standard can silently drop castling rights.
-    v = pos.get("variant", "standard")
-    if v == "chess960":
-        return chess.Board(fen, chess960=True)
-    if v == "standard":
-        return chess.Board(fen, chess960=False)
-    raise ValueError(
-        f"position variant {v!r} cannot be reconstructed as orthodox "
-        "chess — honour it upstream or drop the record"
-    )
+    variant = pos.get("variant", "standard")
+    if variant not in ("standard", "chess960"):
+        raise ValueError(f"unsupported chess variant {variant!r}")
+    return chess.Board(fen, chess960=variant == "chess960")
 
 
 def build_batch(
@@ -61,7 +56,7 @@ def build_batch(
         heads[i] = enc.head
         stm_white = b.turn == chess.WHITE
         tgts = record_targets(rec, stm_white)
-        # value targets exclude results: a game outcome feeds L_result only
+        # Avoid counting an outcome twice in the scalar loss.
         u_targets.append([t.u for t in tgts if t.u is not None and not t.is_result])
         u_bounds.append([(t.u_lo, t.u_hi) for t in tgts if t.is_bound])
         wdl_targets.append([t.wdl for t in tgts if t.wdl is not None])
@@ -130,7 +125,7 @@ def run_pilot(
     steps_per_epoch = math.ceil(len(train_recs) / config.batch_size)
     total_steps = steps_per_epoch * config.epochs
     run_identity = {
-        "training_version": 2,
+        "training_version": 3,  # pawn threat factors now preserve attack direction
         "feature_schema_id": SPEC.schema_id,
         "feature_schema_version": SPEC.schema_version,
         "record_schema_version": RECORD_SCHEMA_VERSION,
@@ -143,6 +138,8 @@ def run_pilot(
     }
     ck = load_latest(ckpt_root) if resume else None
     start_step = 0
+    history: list[dict] = []
+    terms, counts = Counter(), Counter()
     if ck is not None:
         state = ck.state()
         for key, value in run_identity.items():
@@ -151,6 +148,9 @@ def run_pilot(
         if state["step"] != ck.step or ck.step > total_steps:
             raise ValueError("checkpoint step is inconsistent with the requested run")
         start_step = ck.step
+        history = state["history"]
+        terms.update(state["epoch_terms"])
+        counts.update(state["epoch_counts"])
 
     encoder = FeatureEncoder()
     t0 = time.perf_counter()
@@ -170,29 +170,32 @@ def run_pilot(
             model.v[k] = optim[f"v::{k}"]
         model.step_count = start_step
         sampler.set_state(state["sampler"])
+        epoch, batch_offset = divmod(start_step, steps_per_epoch)
+        if (sampler.epoch, sampler.offset) != (epoch, batch_offset * config.batch_size):
+            raise ValueError("checkpoint sampler position does not match the optimizer step")
 
-    history: list[dict] = []
-    losses_epoch: list[float] = []
     for step in range(start_step, total_steps):
         # Keep the partial batch in its own epoch, including after a restart.
         idx = sampler.next_batch(min(config.batch_size, len(train_recs) - sampler.offset))
         batch = build_batch([train_recs[i] for i in idx], encoder, enc_cache)
         fwd = model.forward(batch, need_grad=True)
-        loss, grads = model.losses(fwd, batch, config.loss_weights)
+        _, grads = model.losses(fwd, batch, config.loss_weights)
         g = model.backward(fwd, batch, grads)
         model.apply_grads(g, config.lr, config.loss_weights)
-        losses_epoch.append(loss)
-        if (step + 1) % steps_per_epoch == 0:
-            ep = (step + 1) // steps_per_epoch
+        terms.update(grads["term_loss"])
+        counts.update(grads["term_counts"])
+        if sampler.offset == 0:
+            coeff = config.loss_weights.coefficients(counts)
             history.append(
                 {
-                    "epoch": ep,
-                    "loss": float(np.mean(losses_epoch)),
-                    "terms": grads["term_loss"],
-                    "counts": grads["term_counts"],
+                    "epoch": sampler.epoch,
+                    "loss": float(sum(coeff[k] * terms[k] for k in coeff)),
+                    "terms": dict(terms),
+                    "counts": dict(counts),
                 }
             )
-            losses_epoch = []
+            terms.clear()
+            counts.clear()
         if checkpoint_every is not None and (
             (step + 1) % checkpoint_every == 0 or step + 1 == total_steps
         ):
@@ -206,6 +209,9 @@ def run_pilot(
                 state={
                     "step": step + 1,
                     "sampler": sampler.get_state(),
+                    "history": history,
+                    "epoch_terms": dict(terms),
+                    "epoch_counts": dict(counts),
                     **run_identity,
                 },
             )

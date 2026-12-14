@@ -1,19 +1,7 @@
-"""Compiled evaluation kernels (nopython).
+"""Incremental F512 and classical evaluation for compiled search.
 
-Ports of ``engine.evaluate.Stack`` (lazy incremental F512 accumulator with
-king-bucket Finny refresh cache) and ``simple_eval`` onto the arena layout.
-Reuses the owner's njit row resolvers / accumulators / head kernels from
-``engine.evaluate`` so the feature math is the same code, not a rewrite.
-
-Mirror map (python -> kernel):
-  Stack.set_root    -> n_ev_set_root
-  Stack.push        -> n_ev_push      (call BEFORE k_make, like the oracle)
-  Stack.pop         -> n_ev_pop
-  Stack._ensure     -> n_ev_ensure    (same replay-vs-refresh chooser costs)
-  Stack._apply_diff -> n_ev_apply_diff
-  Stack._refresh    -> n_ev_refresh   (Finny cache = FSIG/FACC/FPSQP/FPSQT)
-  Evaluator.evaluate-> n_ev_evaluate
-  simple_eval       -> n_simple_eval
+Record the move on the shadow board before k_make. On demand, replay changes
+from a valid ancestor or refresh from the cache for the current king bucket.
 """
 
 from __future__ import annotations
@@ -44,6 +32,7 @@ from engine.kernels.layout import (
     I_SCALESHIFT,
     I_SIDE,
     X_ACC,
+    X_ACC32,
     X_AFRAME,
     X_AREFRESH,
     X_AVALID,
@@ -72,7 +61,7 @@ from engine.kernels.layout import (
     X_PSQTA,
     X_PSQTW,
     X_PSQW,
-    X_RBADD,
+    X_PSQENUM,
     X_SBB,
     X_SCR64,
     X_SKING,
@@ -106,33 +95,33 @@ from engine.evaluate import (
     _paired_transform_nb,
     _reverse_ops,
     ACC_BOUND,
+    HALF,
+    HEAD_IN,
     MAX_ACTIVE_PP,
     MAX_ACTIVE_THREATS,
     PP_OP_CAP,
+    PP_ROWS,
+    PSQ_ROWS,
     PSQT_BUCKETS,
     THREAT_OP_CAP,
+    THREAT_ROWS,
 )
-from engine.search import EVAL_CLAMP, MATE, MATE_IN_MAX  # noqa: F401
+from engine.search import PIECE_VALUE
 
 _psqt_tab = TABLES["PSQT"]
 _K12 = TABLES["K12"]
+_PVAL = np.asarray(PIECE_VALUE, dtype=np.int64)
 
-COST_REPLAY_PLY = 5500
-COST_REPLAY_ROW = 350
-COST_REFRESH_COLD = 20000
-COST_REFRESH_WARM = 7000
-
-# king-normalization frame — mirror of evaluate._frame
+COST_REPLAY_PLY = _ev.Stack.COST_REPLAY_PLY_NS
+COST_REPLAY_ROW = _ev.Stack.COST_REPLAY_ROW_NS
+COST_REFRESH_COLD = _ev.Stack.COST_REFRESH_COLD_NS
+COST_REFRESH_WARM = _ev.Stack.COST_REFRESH_WARM_NS
 
 
 @njit(cache=True)
 def n_frame(ksq, p):
-    # frame = (bucket << 1) | mirror; mirror = 1 iff orientation term has the
-    # file-flip bit set iff ksq & 4.  bucket = K12[ksq ^ (56*p)].
+    # The low bit records a file reflection within the king bucket.
     return np.int64((_K12[ksq ^ (56 * p)] << 1) | ((ksq >> 2) & 1))
-
-
-# shadow-board lifecycle — mirror of Stack.set_root / push / pop
 
 
 @njit(cache=True)
@@ -160,7 +149,7 @@ def n_ev_set_root(ctx):
 
 @njit(cache=True)
 def n_ev_push(ctx, move):
-    """Record narrow dirties for ``move`` (pre-move board state)."""
+    """Record changed feature rows before making the move."""
     U = ctx[AU]
     L = ctx[AI]
     N = ctx[A32]
@@ -245,13 +234,9 @@ def n_ev_pop(ctx):
     L[X_ST + I_ADEPTH] = k - 1
 
 
-# materialization — mirrors Stack._ensure / _apply_diff / _refresh
-
-
 @njit(cache=True)
 def n_ev_apply_diff(ctx, k, p):
-    """Apply ply-k's recorded delta onto the working accumulator at the
-    current depth, perspective p — mirror of Stack._apply_diff."""
+    """Apply changes from ply k to the current accumulator for perspective p."""
     U = ctx[AU]
     L = ctx[AI]
     N = ctx[A32]
@@ -269,14 +254,14 @@ def n_ev_apply_diff(ctx, k, p):
         + (depth * 2 + p) * PSQT_BUCKETS
         + PSQT_BUCKETS
     ]
-    psqw = S[X_PSQW : X_PSQW + 9216 * CHANNELS].reshape(9216, CHANNELS)
-    thrw = B[X_THRW : X_THRW + 59808 * CHANNELS].reshape(59808, CHANNELS)
-    ppw = B[X_PPW : X_PPW + 1488 * CHANNELS].reshape(1488, CHANNELS)
-    psqtw = S[X_PSQTW : X_PSQTW + 9216 * PSQT_BUCKETS].reshape(9216, PSQT_BUCKETS)
+    psqw = S[X_PSQW : X_PSQW + PSQ_ROWS * CHANNELS].reshape(PSQ_ROWS, CHANNELS)
+    thrw = B[X_THRW : X_THRW + THREAT_ROWS * CHANNELS].reshape(THREAT_ROWS, CHANNELS)
+    ppw = B[X_PPW : X_PPW + PP_ROWS * CHANNELS].reshape(PP_ROWS, CHANNELS)
+    psqtw = S[X_PSQTW : X_PSQTW + PSQ_ROWS * PSQT_BUCKETS].reshape(PSQ_ROWS, PSQT_BUCKETS)
     tops_k = W[X_TOPS + k * THREAT_OP_CAP : X_TOPS + k * THREAT_OP_CAP + THREAT_OP_CAP]
     pops_k = B[X_POPS + k * 24 : X_POPS + k * 24 + 24].reshape(8, 3)
     pawnbb_k = U[X_PAWNBB + k * 4 : X_PAWNBB + k * 4 + 4]
-    rows_touched, pp_max, thr_max, _psq_rows_touched, peak = _apply_ply(
+    _, pp_max, thr_max, _, peak = _apply_ply(
         acc,
         psqt_acc,
         psqw,
@@ -300,8 +285,7 @@ def n_ev_apply_diff(ctx, k, p):
 
 @njit(cache=True)
 def n_ev_refresh(ctx, k, p):
-    """Recompute perspective p at ply k through the Finny refresh cache —
-    mirror of Stack._refresh (piece-set signature hit / diff / cold)."""
+    """Reuse a cached position, update changed rows or evaluate from scratch."""
     U = ctx[AU]
     L = ctx[AI]
     N = ctx[A32]
@@ -318,10 +302,10 @@ def n_ev_refresh(ctx, k, p):
     psqt = N[
         X_PSQTA + (k * 2 + p) * PSQT_BUCKETS : X_PSQTA + (k * 2 + p) * PSQT_BUCKETS + PSQT_BUCKETS
     ]
-    psqw = S[X_PSQW : X_PSQW + 9216 * CHANNELS].reshape(9216, CHANNELS)
-    thrw = B[X_THRW : X_THRW + 59808 * CHANNELS].reshape(59808, CHANNELS)
-    ppw = B[X_PPW : X_PPW + 1488 * CHANNELS].reshape(1488, CHANNELS)
-    psqtw = S[X_PSQTW : X_PSQTW + 9216 * PSQT_BUCKETS].reshape(9216, PSQT_BUCKETS)
+    psqw = S[X_PSQW : X_PSQW + PSQ_ROWS * CHANNELS].reshape(PSQ_ROWS, CHANNELS)
+    thrw = B[X_THRW : X_THRW + THREAT_ROWS * CHANNELS].reshape(THREAT_ROWS, CHANNELS)
+    ppw = B[X_PPW : X_PPW + PP_ROWS * CHANNELS].reshape(PP_ROWS, CHANNELS)
+    psqtw = S[X_PSQTW : X_PSQTW + PSQ_ROWS * PSQT_BUCKETS].reshape(PSQ_ROWS, PSQT_BUCKETS)
     fsig = U[X_FSIG + (p * FINNY_FRAMES + f) * 12 : X_FSIG + (p * FINNY_FRAMES + f) * 12 + 12]
     thr_enum = N[X_THRENUM : X_THRENUM + MAX_ACTIVE_THREATS + 8]
     pp_enum = N[X_PPENUM : X_PPENUM + 160]
@@ -331,8 +315,6 @@ def n_ev_refresh(ctx, k, p):
         if fsig[i] != bb[i]:
             sig_match = False
             break
-    n_thr = 0
-    n_pp = 0
     if Y[X_FVALID + p * FINNY_FRAMES + f] and sig_match:
         facc = S[
             X_FACC + (p * FINNY_FRAMES + f) * CHANNELS : X_FACC
@@ -350,7 +332,7 @@ def n_ev_refresh(ctx, k, p):
             psqt[i] = fpsqt[i]
         return
     if Y[X_FVALID + p * FINNY_FRAMES + f]:
-        # Finny difference: cached PSQ part +- changed piece rows.
+        # Reuse the piece-square sums and recompute threats and pawn pairs.
         n_thr = _enum_threats(mb, bb, occ, p, orient, thr_enum)
         assert n_thr <= MAX_ACTIVE_THREATS
         n_pp = _enum_pp(bb[0], bb[6], p, orient, pp_enum)
@@ -393,8 +375,8 @@ def n_ev_refresh(ctx, k, p):
                     psq_part[i] += np.int32(psqw[r, i])
                 for i in range(PSQT_BUCKETS):
                     psqt_part[i] += np.int64(psqtw[r, i])
-        # widened bound check before the int16 store (mirror of _refresh)
-        tmp = np.empty(CHANNELS, np.int32)
+        # Check the widened sum before narrowing the stored accumulator.
+        tmp = N[X_ACC32 : X_ACC32 + CHANNELS]
         for i in range(CHANNELS):
             tmp[i] = psq_part[i]
         assert _ev._acc_peak(tmp) <= ACC_BOUND
@@ -407,9 +389,9 @@ def n_ev_refresh(ctx, k, p):
         for i in range(PSQT_BUCKETS):
             psqt[i] = np.int32(psqt_part[i])
     else:
-        psq_buf = N[X_RBADD : X_RBADD + 40]
+        psq_buf = N[X_PSQENUM : X_PSQENUM + 40]
         bias = S[X_BIAS : X_BIAS + CHANNELS]
-        n_psq, n_thr, n_pp, peak = _enum_apply_persp(
+        _, n_thr, n_pp, peak = _enum_apply_persp(
             acc,
             psqt,
             psq_part,
@@ -430,7 +412,6 @@ def n_ev_refresh(ctx, k, p):
         )
         assert n_thr <= MAX_ACTIVE_THREATS and n_pp <= MAX_ACTIVE_PP
         assert peak <= ACC_BOUND
-    # store into finny slot
     for i in range(12):
         fsig[i] = bb[i]
     facc = S[
@@ -458,7 +439,7 @@ def n_ev_refresh(ctx, k, p):
 
 @njit(cache=True)
 def n_ev_ensure(ctx, p):
-    """Mirror of Stack._ensure: valid-ancestor replay vs refresh chooser."""
+    """Replay from a valid ancestor when cheaper than a full refresh."""
     L = ctx[AI]
     N = ctx[A32]
     S = ctx[A16]
@@ -511,12 +492,8 @@ def n_ev_ensure(ctx, p):
 
 @njit(cache=True)
 def n_ev_materialize(ctx):
-    """Materialize both perspectives at the current depth."""
     n_ev_ensure(ctx, 0)
     n_ev_ensure(ctx, 1)
-
-
-# scalar evaluation — mirror of Evaluator.evaluate and simple_eval
 
 
 @njit(cache=True)
@@ -529,13 +506,13 @@ def n_ev_evaluate(ctx):
     n_ev_materialize(ctx)
     d = L[X_ST + I_ADEPTH]
     stm = L[X_ST + I_SIDE]
-    x = N[X_EVALX : X_EVALX + 512]
+    x = N[X_EVALX : X_EVALX + HEAD_IN]
     acc_s = S[X_ACC + (d * 2 + stm) * CHANNELS : X_ACC + (d * 2 + stm) * CHANNELS + CHANNELS]
     acc_n = S[
         X_ACC + (d * 2 + (stm ^ 1)) * CHANNELS : X_ACC + (d * 2 + (stm ^ 1)) * CHANNELS + CHANNELS
     ]
-    _paired_transform_nb(acc_s, x[:256])
-    _paired_transform_nb(acc_n, x[256:512])
+    _paired_transform_nb(acc_s, x[:HALF])
+    _paired_transform_nb(acc_n, x[HALF:])
     pc = k_pop64(U[X_OCC + 2])
     bucket = pc - 2
     if bucket < 0:
@@ -569,8 +546,7 @@ def n_ev_evaluate(ctx):
 
 @njit(cache=True)
 def n_simple_eval(ctx):
-    """Mirror of search.simple_eval — PVAL[t] + PSQT[t][s ^ (56 if black)],
-    +10 tempo for the side to move."""
+    """Material, piece-square bonuses and a ten-centipawn tempo bonus."""
     B = ctx[A8]
     score = np.int64(0)
     for sq in range(64):
@@ -586,12 +562,9 @@ def n_simple_eval(ctx):
     return -score + 10
 
 
-_PVAL = np.asarray((100, 320, 330, 500, 950, 0), dtype=np.int64)
-
-
 @njit(cache=True)
 def n_static_eval(ctx, ply):
-    """`_static_eval` mirror — returns corrected eval in (-MATE, MATE)."""
+    """Clamp the raw score before any history correction."""
     L = ctx[AI]
     if L[X_ST + I_EVALKIND] == 1:
         raw = n_ev_evaluate(ctx)

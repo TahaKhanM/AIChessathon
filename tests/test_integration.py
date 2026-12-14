@@ -26,20 +26,6 @@ MATE_AT_CAP_FEN = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3
 _buf = [0] * 256
 
 
-def _legal_set(board: Board) -> set[str]:
-    return set(legal_uci(board))
-
-
-def _diag_sink(monkeypatch) -> list[dict]:
-    rows: list[dict] = []
-
-    def sink(payload: dict) -> None:
-        rows.append(payload)
-
-    monkeypatch.setattr(agent_rx, "_emit", sink)
-    return rows
-
-
 @pytest.fixture(scope="module")
 def weights() -> EvalWeights:
     weights = EvalWeights.random(0x5EED)
@@ -48,16 +34,11 @@ def weights() -> EvalWeights:
     return weights
 
 
-@pytest.fixture()
+@pytest.fixture
 def agent(weights, monkeypatch):
-    """Fresh history, transposition table and evaluator state for each test."""
-    diags = _diag_sink(monkeypatch)
-    ag = agent_rx.Agent(weights, {"weights": "random", "seed": 0x5EED}, tt_mib=8)
-    yield ag, diags
-    ag.state = None
-
-
-# Model <-> weights round-trip
+    diags = []
+    monkeypatch.setattr(agent_rx, "_emit", diags.append)
+    return agent_rx.Agent(weights, {"weights": "random", "seed": 0x5EED}, tt_mib=8), diags
 
 
 def test_model_roundtrip_parity(weights):
@@ -109,12 +90,8 @@ def test_export_path_and_numpy_wrapper_agree(weights, tmp_path):
 
 def test_evaluator_is_the_value_fn(agent):
     ag, _ = agent
-    # The searcher must call OUR wrapped F512-EF evaluator, not simple_eval.
     assert ag.searcher.eval_fn.__self__ is ag
     assert isinstance(ag.evaluator, agent_rx.Evaluator)
-
-
-# get_move: legality battery
 
 
 @pytest.mark.parametrize(
@@ -131,19 +108,16 @@ def test_evaluator_is_the_value_fn(agent):
 def test_get_move_returns_legal_uci(agent, fen):
     ag, diags = agent
     uci = ag.get_move(fen, 5000)
-    assert uci in _legal_set(Board.from_fen(fen))
+    assert uci in legal_uci(Board.from_fen(fen))
     assert ag.fallback_events == 0
     assert not any(str(d.get("reason", "")).startswith("fallback:") for d in diags)
 
 
 def test_promotion_suffix_formation(agent):
-    """Promotion UCI suffixes form correctly end-to-end (not just legality)."""
     board = Board.from_fen(PROMO_FEN)
     promos = {m for m in legal_uci(board) if len(m) == 5}
     assert promos == {"a7a8q", "a7a8r", "a7a8b", "a7a8n"}
     ag, _ = agent
-    # Force the returned move to be a promotion by capping the choice set at
-    # the promotion square via a stored-answer hit.
     for promo in ("a7a8q", "a7a8n"):
         ag.root_table = lambda _state, p=promo: p
         assert ag.get_move(PROMO_FEN, 200) == promo
@@ -164,48 +138,19 @@ def test_get_move_malformed_fen(agent):
     assert "fallback:fen_parse" in reasons
 
 
-# History reconciliation
-
-
-def _opp_reply(board: Board) -> int:
-    """Deterministic 'opponent' move: first legal in generator order."""
-    generate_legal(board, _buf)
-    return _buf[0]
-
-
-def test_history_reconciles_across_calls(agent):
+@pytest.mark.parametrize("budget", [200, 5000])
+def test_history_reconciles_across_calls(agent, budget):
     ag, diags = agent
     ref = chess.Board()
-    u1 = ag.get_move(STARTPOS, 5000)
-    ref.push(chess.Move.from_uci(u1))
-    # opponent plays the first legal reply by our own generator
-    our_board = Board.from_fen(ref.fen())
-    opp = _opp_reply(our_board)
-    ref.push(chess.Move.from_uci(move_to_uci(opp)))
-    u2 = ag.get_move(ref.fen(), 5000)
-    assert u2 in {m.uci() for m in ref.legal_moves}
-    # root + our move + inferred opponent move + our next move == 4 records,
-    # and the opponent's reply was reconciled without a reset.
+    ref.push_uci(ag.get_move(STARTPOS, budget))
+    assert ag.state.unknown_prefix
+    ref.push(next(iter(ref.legal_moves)))
+    ref.push_uci(ag.get_move(ref.fen(), budget))
+    assert ag.state.board.to_fen() == ref.fen(en_passant="fen")
+    assert ag.state.unknown_prefix
     assert ag.state._game_n == 4
     assert ag.history_resets == 0
     assert not any(d.get("event") == "history_discontinuity" for d in diags)
-
-
-def test_unknown_prefix_is_retained(agent):
-    ag, _ = agent
-    u1 = ag.get_move(STARTPOS, 200)
-    assert ag.state.unknown_prefix is True
-    # Continue the real game: our returned move + a deterministic reply.
-    ref = chess.Board()
-    ref.push(chess.Move.from_uci(u1))
-    our = Board.from_fen(ref.fen())
-    ref.push(chess.Move.from_uci(move_to_uci(_opp_reply(our))))
-    u2 = ag.get_move(ref.fen(), 200)
-    assert u2 in {m.uci() for m in ref.legal_moves}
-    # The reconciled history grew, but the pre-start prefix stays unknown.
-    assert ag.state.unknown_prefix is True
-    assert ag.state._game_n == 4
-    assert ag.history_resets == 0
 
 
 def test_unmatched_observation_resets_and_reports(agent):
@@ -234,7 +179,7 @@ def test_root_gate_illegal_answer_falls_to_search(agent):
     ag.root_table = lambda state: "a1a8"  # never legal in the start position
     uci = ag.get_move(STARTPOS, 5000)
     assert uci != "a1a8"
-    assert uci in _legal_set(Board.from_fen(STARTPOS))
+    assert uci in legal_uci(Board.from_fen(STARTPOS))
 
 
 def test_root_gate_exception_falls_to_search(agent):
@@ -245,7 +190,7 @@ def test_root_gate_exception_falls_to_search(agent):
 
     ag.root_table = boom
     uci = ag.get_move(STARTPOS, 5000)
-    assert uci in _legal_set(Board.from_fen(STARTPOS))
+    assert uci in legal_uci(Board.from_fen(STARTPOS))
     assert ag.fallback_events == 0  # a gate error is a miss, not a fallback
 
 
@@ -253,7 +198,7 @@ def test_root_gate_miss_searches(agent):
     ag, diags = agent
     ag.root_table = lambda state: None
     uci = ag.get_move(STARTPOS, 5000)
-    assert uci in _legal_set(Board.from_fen(STARTPOS))
+    assert uci in legal_uci(Board.from_fen(STARTPOS))
     assert any(d.get("book") == "miss" for d in diags)
 
 
@@ -270,23 +215,14 @@ def test_root_gate_ineligible_after_move_20(agent):
     fen = "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 25"
     uci = ag.get_move(fen, 200)
     assert not called
-    assert uci in _legal_set(Board.from_fen(fen))
+    assert uci in legal_uci(Board.from_fen(fen))
     assert any(d.get("book") == "ineligible" for d in diags)
 
 
-# Abort safety / clocks
-
-
-def test_zero_clock_returns_legal_instantly(agent):
+@pytest.mark.parametrize("budget", [0, 1])
+def test_empty_clock_returns_legal_move(agent, budget):
     ag, _ = agent
-    uci = ag.get_move(STARTPOS, 0)
-    assert uci in _legal_set(Board.from_fen(STARTPOS))
-
-
-def test_tiny_clock_returns_legal(agent):
-    ag, _ = agent
-    uci = ag.get_move(STARTPOS, 1)
-    assert uci in _legal_set(Board.from_fen(STARTPOS))
+    assert ag.get_move(STARTPOS, budget) in legal_uci(Board.from_fen(STARTPOS))
 
 
 def test_aborted_iteration_keeps_completed_pv(agent):
@@ -298,9 +234,6 @@ def test_aborted_iteration_keeps_completed_pv(agent):
     ag.evaluator.set_root(state.board)
     full = ag.searcher.search(state, max_depth=4)
     assert full.move and full.depth >= 3 and not full.fallback_used
-    # Now abort mid-iteration: the returned move is the last completed
-    # commit (or the legal fallback if nothing completed) — never the torn
-    # in-flight root candidate.
     res = None
     last = None
     for limit in (60, 150, 400, 1200, 4000):
@@ -320,18 +253,13 @@ def test_aborted_iteration_keeps_completed_pv(agent):
         # zero completed iterations: the pre-search legal fallback stands
         assert generate_legal(state.board, _buf) > 0
         assert res.move == _buf[0]
-    assert res.move == 0 or move_to_uci(res.move) in _legal_set(state.board)
+    assert res.move == 0 or move_to_uci(res.move) in legal_uci(state.board)
     # and the completed-iteration commit is intact either way
     assert full.pv and all(m != 0 for m in full.pv)
 
 
 def test_get_move_never_plays_torn_pv(agent, monkeypatch):
-    """The packaged path plays the completed PV head, never a torn root move.
-
-    Agent-level guarantee independent of the search driver:
-    if a SearchResult carries partial=True with a completed PV, get_move
-    returns pv[0] even when result.move holds a different legal root move.
-    """
+    """A partial result can contain two legal moves. Play the committed one."""
     ag, diags = agent
     state = GameState.from_fen(STARTPOS)
     ag.evaluator.set_root(state.board)
@@ -358,8 +286,7 @@ def test_get_move_never_plays_torn_pv(agent, monkeypatch):
     )
     assert any(d.get("event") == "pv_guard" for d in diags)
 
-    # With zero completed iterations the resolved partial root move is
-    # still a legal, playable answer (no completed PV exists to keep).
+    # Without a completed iteration, any legal move is playable.
     def all_aborted(*a, **k):
         res = SearchResult()
         res.move = torn
@@ -369,16 +296,14 @@ def test_get_move_never_plays_torn_pv(agent, monkeypatch):
 
     monkeypatch.setattr(ag.searcher, "search", all_aborted)
     ag.state = None
-    assert ag.get_move(STARTPOS, 5000) in _legal_set(Board.from_fen(STARTPOS))
+    assert ag.get_move(STARTPOS, 5000) in legal_uci(Board.from_fen(STARTPOS))
 
 
 def test_get_move_on_terminal_draw_root_returns_legal(agent):
-    """A root the referee already drew (fifty-move w/ mate-in-1) is not
-    searched as a win: get_move returns a legal move, no search ran."""
     ag, diags = agent
     fen = "6k1/8/6K1/8/8/8/8/R7 w - - 100 60"  # Ra8# exists; referee: draw
     uci = ag.get_move(fen, 2000)
-    assert uci in _legal_set(Board.from_fen(fen))
+    assert uci in legal_uci(Board.from_fen(fen))
     assert ag.last_result is None  # search never ran on a decided root
     assert any(d.get("event") == "root_terminal" for d in diags)
 
@@ -391,7 +316,7 @@ def test_search_exception_falls_back(agent, monkeypatch):
 
     monkeypatch.setattr(ag.searcher, "search", boom)
     uci = ag.get_move(STARTPOS, 5000)
-    assert uci in _legal_set(Board.from_fen(STARTPOS))
+    assert uci in legal_uci(Board.from_fen(STARTPOS))
     assert ag.fallback_events == 1
     assert any(d.get("reason") == "fallback:search_exception" for d in diags)
 
@@ -409,7 +334,7 @@ def test_board_desync_detected_and_rebuilt(agent, monkeypatch):
 
     monkeypatch.setattr(ag.searcher, "search", corrupt)
     uci = ag.get_move(STARTPOS, 200)
-    assert uci in _legal_set(Board.from_fen(STARTPOS))
+    assert uci in legal_uci(Board.from_fen(STARTPOS))
     assert ag.fallback_events == 1
     assert any(d.get("reason") == "fallback:board_desync" for d in diags)
     expected = chess.Board()
@@ -425,7 +350,7 @@ def test_evaluator_fault_degrades_to_simple_eval(agent, monkeypatch):
 
     monkeypatch.setattr(ag.evaluator, "evaluate", boom)
     uci = ag.get_move(STARTPOS, 5000)
-    assert uci in _legal_set(Board.from_fen(STARTPOS))
+    assert uci in legal_uci(Board.from_fen(STARTPOS))
     assert ag.eval_faults >= 1
     assert not np.any(ag.searcher.tt.clusters)
     assert any(d.get("reason") == "fallback:evaluator_fault" for d in diags)
@@ -468,14 +393,7 @@ def test_threefold_agrees_with_referee():
     state = GameState.from_fen(STARTPOS)
     b = chess.Board()
     for uci in ("g1f3", "g8f6", "f3g1", "f6g8") * 2:
-        move = None
-        n = generate_legal(state.board, _buf)
-        for i in range(n):
-            if move_to_uci(_buf[i]) == uci:
-                move = _buf[i]
-                break
-        assert move is not None
-        state._push_game(move)
-        b.push(chess.Move.from_uci(uci))
+        state.apply_own_uci(uci)
+        b.push_uci(uci)
     assert referee_terminal(state) == ("draw", "threefold_repetition")
     assert b.is_repetition(3)

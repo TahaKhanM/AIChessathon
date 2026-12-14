@@ -9,13 +9,13 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from typing import TYPE_CHECKING
-
 from engine.model_io import (
-    HEADER_BYTES,
+    FLAG_PACKED,
+    payload_accounting,
     read_model,
     write_model,
     unpack_signed,
@@ -37,11 +37,10 @@ def integerize(
     spec: FeatureSpec = SPEC,
     factorized: bool = True,
 ) -> IntegerModel:
-    """Produce the IntegerModel from trainable float params.
-
-    ``enc`` supplies the factorizer index maps (row -> factor row), so the
-    fold is generated from the same schema-driven maps as extraction.
-    """
+    """Fold the same row factors used by the forward pass."""
+    for name, weights in params.items():
+        if not np.isfinite(weights).all():
+            raise ValueError(f"non-finite weights in {name}")
     lim = {
         "psq": spec.psq.coefficient_abs_limit,
         "thr": spec.threats.coefficient_abs_limit,
@@ -59,7 +58,7 @@ def integerize(
     psq = fold_rows("psq_w", "psq_fac", enc.psq_row_to_fac, lim["psq"]).astype(np.int16)
     thr = fold_rows("thr_w", "thr_fac", enc.thr_row_to_fac, lim["thr"]).astype(np.int8)
     pp = fold_rows("pp_w", "pp_fac", enc.pp_row_to_fac, lim["pp"]).astype(np.int8)
-    out = IntegerModel(
+    return IntegerModel(
         psq_w=psq,
         thr_w=thr,
         pp_w=pp,
@@ -73,42 +72,41 @@ def integerize(
         psqt_w=fq(params["psqt_w"], spec.psqt_abs_limit).astype(np.int16),
         psqt_b=fq(params["psqt_b"], 2**31 - 1).astype(np.int32),
     )
-    return out
 
 
 def int_model_sections(model: IntegerModel) -> dict:
     """IntegerModel ([out][in] heads) -> model_io section dict ([in][out])."""
     return {
-        "bias": np.asarray(model.ft_b, dtype=np.int16),
-        "psq": np.asarray(model.psq_w, dtype=np.int16),
-        "thr": np.asarray(model.thr_w, dtype=np.int8),
-        "pp": np.asarray(model.pp_w, dtype=np.int8),
+        "bias": model.ft_b,
+        "psq": model.psq_w,
+        "thr": model.thr_w,
+        "pp": model.pp_w,
         "head_w1": np.ascontiguousarray(model.w1.transpose(0, 2, 1)),
-        "head_b1": np.asarray(model.b1, dtype=np.int32),
+        "head_b1": model.b1,
         "head_w2": np.ascontiguousarray(model.w2.transpose(0, 2, 1)),
-        "head_b2": np.asarray(model.b2, dtype=np.int32),
+        "head_b2": model.b2,
         "head_w3": np.ascontiguousarray(model.w3.transpose(0, 2, 1)),
-        "head_b3": np.asarray(model.b3, dtype=np.int32),
-        "psqt_w": np.asarray(model.psqt_w, dtype=np.int16),
-        "psqt_b": np.asarray(model.psqt_b, dtype=np.int32),
+        "head_b3": model.b3,
+        "psqt_w": model.psqt_w,
+        "psqt_b": model.psqt_b,
     }
 
 
 def sections_to_int_model(d: dict) -> IntegerModel:
     """model_io decoded sections ([in][out]) -> IntegerModel ([out][in])."""
     return IntegerModel(
-        psq_w=np.asarray(d["psq"], dtype=np.int16),
-        thr_w=np.asarray(d["thr"], dtype=np.int8),
-        pp_w=np.asarray(d["pp"], dtype=np.int8),
-        ft_b=np.asarray(d["bias"], dtype=np.int16),
+        psq_w=d["psq"],
+        thr_w=d["thr"],
+        pp_w=d["pp"],
+        ft_b=d["bias"],
         w1=np.ascontiguousarray(d["head_w1"].transpose(0, 2, 1)),
-        b1=np.asarray(d["head_b1"], dtype=np.int32),
+        b1=d["head_b1"],
         w2=np.ascontiguousarray(d["head_w2"].transpose(0, 2, 1)),
-        b2=np.asarray(d["head_b2"], dtype=np.int32),
+        b2=d["head_b2"],
         w3=np.ascontiguousarray(d["head_w3"].transpose(0, 2, 1)),
-        b3=np.asarray(d["head_b3"], dtype=np.int32),
-        psqt_w=np.asarray(d["psqt_w"], dtype=np.int16),
-        psqt_b=np.asarray(d["psqt_b"], dtype=np.int32),
+        b3=d["head_b3"],
+        psqt_w=d["psqt_w"],
+        psqt_b=d["psqt_b"],
     )
 
 
@@ -129,7 +127,7 @@ def _numeric_meta(spec: FeatureSpec) -> dict:
 
 
 def _export_meta(spec: FeatureSpec, extra_meta: dict | None) -> dict:
-    meta = {
+    return {
         "format": "RXF1",
         "version": EXPORT_VERSION,
         "model_name": spec.name,
@@ -137,14 +135,18 @@ def _export_meta(spec: FeatureSpec, extra_meta: dict | None) -> dict:
         "feature_schema_id": spec.schema_id,
         "channels": spec.channels,
         "numeric": _numeric_meta(spec),
-        # Deployed-rescale fields read by EvalWeights.from_model.
         "scale_num": spec.numeric.cp_num,
         "scale_shift": spec.numeric.cp_shift,
         "neural_bound": spec.numeric.score_bound,
-        # Free-form trainer annotations (step, run id, ...).
         "meta": dict(extra_meta or {}),
     }
-    return meta
+
+
+def _payload(blob: bytes) -> memoryview:
+    """Use the validated RXF1 payload size regardless of JSON formatting."""
+    flags = struct.unpack_from("<H", blob, 6)[0]
+    size = payload_accounting(packed=bool(flags & FLAG_PACKED))["numeric_payload_bytes"]
+    return memoryview(blob)[-size:]
 
 
 def write_export(
@@ -155,10 +157,7 @@ def write_export(
     blob = write_model(int_model_sections(model), packed=True, meta=meta)
     with open(path, "wb") as fh:
         fh.write(blob)
-    # Payload region = everything after header+meta; meta_len is the exact
-    # JSON write_model serialised (sort_keys).
-    meta_len = len(json.dumps(meta, sort_keys=True).encode())
-    payload = blob[HEADER_BYTES + meta_len :]
+    payload = _payload(blob)
     digest = hashlib.sha256(payload).hexdigest()
     return {
         "path": path,
@@ -187,8 +186,7 @@ def read_export_bytes(blob: bytes) -> tuple[dict, IntegerModel]:
         return _read_export_bytes_legacy(blob)
     d = read_model(blob)
     meta = d.get("_meta", {})
-    meta_len = len(json.dumps(meta, sort_keys=True).encode())
-    payload = blob[HEADER_BYTES + meta_len :]
+    payload = _payload(blob)
     header = {
         "format": "RXF1",
         "version": meta.get("version", EXPORT_VERSION),
@@ -205,12 +203,8 @@ def read_export_bytes(blob: bytes) -> tuple[dict, IntegerModel]:
     return header, sections_to_int_model(d)
 
 
-# Legacy trainer dialect — read-only support for pre-unification artifacts.
-
-
 def _read_export_bytes_legacy(blob: bytes) -> tuple[dict, IntegerModel]:
-    """Pre-unification container: "RXF1" + u16 + u32 hlen + JSON + payload
-    + sha256 trailer, heads are stored as [out][in]."""
+    """Legacy exports store heads by output and append a SHA-256 trailer."""
     if blob[:4] != MAGIC:
         raise ValueError("bad magic")
     version, hlen = struct.unpack("<HI", blob[4:10])

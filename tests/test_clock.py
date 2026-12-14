@@ -1,7 +1,4 @@
-"""Time-allocation and cancellation contracts.
-
-Cover bounded moves-to-go estimates, increment timing, committed principal
-variations and monotonic hard deadlines."""
+"""Time allocation, deadlines and cancellation."""
 
 from __future__ import annotations
 
@@ -15,6 +12,7 @@ from engine.clock import (
     Deadline,
     SoftAllocator,
     SoftScaler,
+    TimeAllocator,
     estimated_moves_to_go,
     hard_deadline_ns,
     measure_unwind_ns,
@@ -42,7 +40,6 @@ def test_remaining_moves_is_nonincreasing() -> None:
         assert cur <= prev, (ply, cur, prev)
         assert cur >= MTG_FLOOR
         prev = cur
-    assert estimated_moves_to_go(600) >= MTG_FLOOR
 
 
 def test_opening_hard_is_seconds_not_subsecond() -> None:
@@ -77,9 +74,6 @@ def test_hard_never_exceeds_remaining_clock() -> None:
 
 
 def test_reserve_is_a_real_remaining_time_floor() -> None:
-    """The hard wall may never commit more than the clock already holds
-    minus reserve/overhead/unwind — including below the reserve, where the
-    spendable residue is zero and no search runs at all."""
     a = SoftAllocator()
     unwind_ms = a.unwind_margin_ns / 1e6
     for left in (120_000, 20_000, 5_000, 900, 300, 150, 108, 100, 50, 1):
@@ -88,7 +82,6 @@ def test_reserve_is_a_real_remaining_time_floor() -> None:
             floor = max(0.0, left - a.reserve_ms - overhead - unwind_ms)
             assert alloc.hard_ns <= floor * 1_000_000, (left, overhead, alloc.hard_ns)
             assert 0 <= alloc.soft_ns <= alloc.hard_ns
-    # below the reserve there is literally nothing to spend
     zero = a.allocate(50, 500, 0)
     assert zero.hard_ns == 0 and zero.soft_ns == 0
     # the floor is monotonic: less clock never gets a bigger wall
@@ -98,6 +91,16 @@ def test_reserve_is_a_real_remaining_time_floor() -> None:
         if prev is not None:
             assert alloc.hard_ns <= prev
         prev = alloc.hard_ns
+
+
+def test_short_clock_without_increment_keeps_a_soft_limit() -> None:
+    for allocator in (TimeAllocator(), SoftAllocator()):
+        budget = allocator.allocate(1000, 0, 0)
+        assert 0 < budget.soft_ns <= budget.hard_ns
+
+
+def test_expired_deadline_at_clock_origin() -> None:
+    assert Deadline.after_ms(0, now=lambda: 0).poll()
 
 
 def test_panic_spends_less_than_increment() -> None:
@@ -124,7 +127,6 @@ def test_scaler_extends_on_instability_and_score_drop() -> None:
     )
     assert unstable > 1.0
     assert stable < 1.0
-    assert unstable > stable
 
 
 def test_committed_move_never_plays_torn_pv() -> None:
@@ -146,24 +148,13 @@ def test_committed_move_never_plays_torn_pv() -> None:
 
 
 def test_deadline_polls_monotonic_wall_not_nodes() -> None:
-    calls = {"n": 0}
-
-    def fake_now() -> int:
-        calls["n"] += 1
-        # First clock sample is before the wall; the next is past it.
-        return 0 if calls["n"] == 1 else 10**12
-
-    d = Deadline(hard_ns=100, check_mask=3, now=fake_now)
-    stopped = False
-    for _ in range(32):
-        if d.poll():
-            stopped = True
-            break
-    assert stopped
-    assert d.stop
-    assert d.clock_reads >= 1
-    # Node limit is optional; this fire is the wall.
-    assert d.nodes < 10_000
+    samples = iter([0, 10**12])
+    deadline = Deadline(hard_ns=100, check_mask=3, now=lambda: next(samples))
+    assert not any(deadline.poll() for _ in range(4))
+    assert deadline.poll()
+    assert deadline.stop
+    assert deadline.clock_reads == 2
+    assert deadline.nodes == 5
 
 
 def test_hard_deadline_ns_subtracts_unwind_and_not_increment() -> None:

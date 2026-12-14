@@ -9,10 +9,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import chess
 import numpy as np
 
-from engine.board import BK, WK, Board, move_to_uci, snapshot
-from engine.clock import SoftAllocator, SoftScaler, now_ns
+from engine.board import MAX_MOVES, Board, move_to_uci, snapshot
+from engine.clock import Allocation, SoftAllocator, SoftScaler, now_ns
 from engine.evaluate import Evaluator, EvalWeights
 from engine import model_io
 from engine.movegen import generate_legal
@@ -21,23 +22,17 @@ from engine.state import GameState, referee_terminal
 from engine.tt import TranspositionTable
 from engine.history import HistoryTables
 
-# Runtime configuration
-
 INCREMENT_MS = 500
-PLY_CAP = 600
 OPENING_BOOK_MAX_FULLMOVE = 20
 TB_MAX_PIECES = 7
 DEFAULT_TT_MIB = 128
 # The slow reference search reads the clock once every eight nodes.
 CHECK_MASK = 7
-# Seed used by deterministic test runs.
 DEFAULT_SEED = 0x8F512E
 MODEL_VERSION = 1
 UTILITY_VERSION = 0
 
-_MOVES = [0] * 256
-
-# Model <-> EvalWeights adapters
+_MOVES = [0] * MAX_MOVES
 
 
 def weights_from_model_dict(model: dict) -> EvalWeights:
@@ -71,11 +66,6 @@ def model_dict_from_weights(w: EvalWeights, meta: dict | None = None) -> dict:
     }
 
 
-# Memory-bounded model decode
-
-read_model_frugal = model_io.read_model
-
-
 def load_weights(path: str | Path) -> tuple[EvalWeights, dict]:
     """Read a trainer export or the uint8 NumPy wrapper used in submissions."""
     with Path(path).open("rb") as fh:
@@ -91,9 +81,6 @@ def load_weights(path: str | Path) -> tuple[EvalWeights, dict]:
     return _weights_from_blob(blob)
 
 
-# Diagnostics: one JSON object per line on stderr (never on the protocol pipe)
-
-
 def _emit(payload: dict) -> None:
     try:
         line = json.dumps(payload, separators=(",", ":"), default=str)
@@ -105,9 +92,6 @@ def _emit(payload: dict) -> None:
         pass
 
 
-# The wired agent
-
-
 def committed_move(result, fallback: int) -> int:
     """Prefer the last completed line over any in-progress candidate."""
     if result is None:
@@ -117,7 +101,7 @@ def committed_move(result, fallback: int) -> int:
 
 
 class Agent:
-    """One process = one game. Holds every piece of mutable play state."""
+    """Keep the evaluator, search tables and history for one game."""
 
     def __init__(
         self,
@@ -197,29 +181,28 @@ class Agent:
                 self._evaluator_fault("evaluate", exc)
         return simple_eval(board)
 
-    def _reconcile(self, fen: str, incoming: Board) -> GameState:
-        """Fold the observed FEN into game history; reset conservatively."""
-        if self.state is not None:
-            previous = self.state.board
-            try:
-                self.state.observe_fen(fen)
-            except Exception as exc:
-                reason = {"reason": "observe_exception", "error": repr(exc)[:300]}
-            else:
-                if self.state.board is previous:
-                    return self.state
-                reason = {"reason": "unmatched_observation"}
+    def _reconcile(self, incoming: Board) -> GameState:
+        if self.state is None:
+            self.state = GameState(
+                incoming, model_version=self.model_version, utility_version=self.utility_version
+            )
+            return self.state
+
+        previous = self.state.board
+        self.state.observe_board(incoming)
+        if self.state.board is not previous:
             self.history_resets += 1
             _emit(
-                {"event": "history_discontinuity", "history_resets": self.history_resets, **reason}
+                {
+                    "event": "history_discontinuity",
+                    "reason": "unmatched_observation",
+                    "history_resets": self.history_resets,
+                }
             )
-        self.state = GameState(
-            incoming, model_version=self.model_version, utility_version=self.utility_version
-        )
         return self.state
 
-    def _root_answer(self, state: GameState) -> tuple[str | None, str]:
-        """Return (uci, "hit"|"miss"|"ineligible"); never raises."""
+    def _root_answer(self, state: GameState, legal: list[int]) -> tuple[str | None, str]:
+        """Check an opening book or tablebase answer against the original position."""
         b = state.board
         eligible = b.fullmove <= OPENING_BOOK_MAX_FULLMOVE or (
             b._occ_all.bit_count() <= TB_MAX_PIECES
@@ -227,36 +210,32 @@ class Agent:
         if not eligible or self.root_table is None:
             return None, "ineligible" if not eligible else "miss"
         try:
-            ans = self.root_table(state)
+            move = resolve_root_answer(self.root_table(state), legal)
         except Exception as exc:
-            _emit(
-                {
-                    "event": "root_gate",
-                    "result": "error",
-                    "error": repr(exc)[:300],
-                }
-            )
+            _emit({"event": "root_gate", "result": "error", "error": repr(exc)[:300]})
             return None, "miss"
-        if ans is None:
-            return None, "miss"
-        n = generate_legal(b, _MOVES)
-        move = resolve_root_answer(ans, _MOVES[:n])
         return (move_to_uci(move), "hit") if move else (None, "miss")
 
-    def _search(self, state: GameState, time_left_ms: int) -> tuple[SearchResult | None, Any]:
+    def _search(
+        self, state: GameState, time_left_ms: int, started: int
+    ) -> tuple[SearchResult | None, Allocation]:
+        try:
+            self.evaluator.set_root(state.board)
+            self._stack_ok = True
+        except Exception as exc:
+            self._evaluator_fault("set_root", exc)
+
+        now = now_ns()
         alloc = self.allocator.allocate(
             max(0, int(time_left_ms)),
             self.increment_ms,
             state.board.absolute_ply(),
-            overhead_ms=self.overhead_ms,
+            overhead_ms=max(self.overhead_ms, (now - started) / 1e6),
         )
-        hard_ns = now_ns() + alloc.hard_ns - self.allocator.unwind_margin_ns
         try:
+            # SoftAllocator has already reserved time to unwind the search.
             result = self.searcher.search(
-                state,
-                soft_ns=alloc.soft_ns,
-                hard_ns=hard_ns,
-                scaler=self.scaler,
+                state, soft_ns=alloc.soft_ns, hard_ns=now + alloc.hard_ns, scaler=self.scaler
             )
         except Exception as exc:
             self.fallback_events += 1
@@ -267,16 +246,41 @@ class Agent:
                     "error": repr(exc)[:300],
                 }
             )
-            return None, alloc
+            result = None
+        finally:
+            if not self._stack_ok:
+                # Never reuse classical scores cached under the neural model's key.
+                self.searcher.new_game()
         return result, alloc
 
+    def _checked_move(self, result: SearchResult | None, legal: list[int]) -> str:
+        move = committed_move(result, legal[0])
+        if result and result.fallback_used:
+            self.fallback_events += 1
+            _emit({"event": "fallback", "reason": "fallback:search_no_result"})
+        if result and result.partial and result.pv and result.move != result.pv[0]:
+            _emit(
+                {
+                    "event": "pv_guard",
+                    "discarded": move_to_uci(result.move),
+                    "played": move_to_uci(result.pv[0]),
+                    "depth": result.depth,
+                }
+            )
+        if move not in legal:
+            self.fallback_events += 1
+            _emit({"event": "fallback", "reason": "fallback:illegal_result"})
+            move = legal[0]
+        return move_to_uci(move)
+
     def get_move(self, fen: str, time_left_ms: int) -> str:
-        t0 = time.perf_counter_ns()
-        # Parse/validate + establish a legal fallback before expensive work.
+        t0 = now_ns()
+        self.last_result = None
         try:
-            incoming = Board.from_fen(fen)
-            if incoming._bb[WK] == 0 or incoming._bb[BK] == 0:
-                raise ValueError("position without both kings")
+            position = chess.Board(fen)
+            if not position.is_valid():
+                raise ValueError("FEN does not describe a valid chess position")
+            incoming = Board.from_chess(position)
             n = generate_legal(incoming, _MOVES)
         except Exception as exc:
             _emit(
@@ -289,102 +293,39 @@ class Agent:
             )
             return "0000"
         if n == 0:
-            # No legal reply (terminal or invalid input): nothing legal exists.
-            _emit(
-                {
-                    "event": "fallback",
-                    "reason": "fallback:no_legal_move",
-                    "fen": str(fen)[:160],
-                }
-            )
+            _emit({"event": "fallback", "reason": "fallback:no_legal_move", "fen": str(fen)[:160]})
             return "0000"
-        fallback = _MOVES[0]
-        fallback_uci = move_to_uci(fallback)
 
+        # Keep a private copy. The book, evaluator and search all reuse move buffers.
+        legal = _MOVES[:n]
+        fallback = move_to_uci(legal[0])
         root_ply = incoming.absolute_ply()
+        result = alloc = None
         try:
-            # Reconcile observed history (unknown-prefix kept on reset).
-            state = self._reconcile(fen, incoming)
-            # Sync the incremental accumulator to the current root.
-            try:
-                self.evaluator.set_root(state.board)
-                self._stack_ok = True
-            except Exception as exc:
-                self._evaluator_fault("set_root", exc)
-
+            state = self._reconcile(incoming)
             term = referee_terminal(state)
-            result: SearchResult | None = None
-            alloc = None
-            self.last_result = None
             if term is not None:
                 gate = f"terminal:{term[1]}"
-                _emit(
-                    {
-                        "event": "root_terminal",
-                        "result": term[0],
-                        "termination": term[1],
-                    }
-                )
-                uci = fallback_uci
+                _emit({"event": "root_terminal", "result": term[0], "termination": term[1]})
+                uci = fallback
             else:
-                # Root eligibility gate -> stored answer or search.
-                answer, gate = self._root_answer(state)
-                if answer is not None:
-                    uci = answer
-                else:
-                    # Bounded ID-PVS + qsearch over TT/histories/evaluator.
-                    snap = snapshot(state.board)
-                    result, alloc = self._search(state, time_left_ms)
-                    if not self._stack_ok:
-                        # A degraded search has stored classical scores under
-                        # the neural model's key. Never reuse them next turn.
-                        self.searcher.new_game()
-                    if snapshot(state.board) != snap:
-                        # A search escape left the root board desynced: rebuild
-                        # from the observed FEN (history resets surface next call).
-                        self.fallback_events += 1
-                        _emit({"event": "fallback", "reason": "fallback:board_desync"})
-                        # incoming can alias the search board on the first turn.
-                        self.state = GameState.from_fen(
-                            fen,
-                            model_version=self.model_version,
-                            utility_version=self.utility_version,
-                        )
-                        state = self.state
-                        result = None
-                    self.last_result = result
-                    if result is not None and result.fallback_used:
-                        self.fallback_events += 1
-                        _emit(
-                            {
-                                "event": "fallback",
-                                "reason": "fallback:search_no_result",
-                            }
-                        )
-                    move = committed_move(result, fallback)
-                    if result and result.partial and result.pv and result.move != result.pv[0]:
-                        _emit(
-                            {
-                                "event": "pv_guard",
-                                "discarded": move_to_uci(result.move),
-                                "played": move_to_uci(result.pv[0]),
-                                "depth": result.depth,
-                            }
-                        )
-                    # Legality recheck against a freshly generated list.
-                    n2 = generate_legal(state.board, _MOVES)
-                    legal = any(_MOVES[i] == move for i in range(n2))
-                    if not legal:
-                        if move:
-                            self.fallback_events += 1
-                            _emit(
-                                {
-                                    "event": "fallback",
-                                    "reason": "fallback:illegal_result",
-                                }
-                            )
-                        move = fallback
-                    uci = move_to_uci(move)
+                before = snapshot(state.board)
+                uci, gate = self._root_answer(state, legal)
+                if uci is None:
+                    result, alloc = self._search(state, time_left_ms, t0)
+                if snapshot(state.board) != before:
+                    # The incoming board can alias the search board on the first turn.
+                    self.fallback_events += 1
+                    _emit({"event": "fallback", "reason": "fallback:board_desync"})
+                    state = self.state = GameState(
+                        Board.from_chess(position),
+                        model_version=self.model_version,
+                        utility_version=self.utility_version,
+                    )
+                    uci, result = fallback, None
+                elif uci is None:
+                    uci = self._checked_move(result, legal)
+                self.last_result = result
         except Exception as exc:
             self.fallback_events += 1
             _emit(
@@ -394,19 +335,14 @@ class Agent:
                     "error": repr(exc)[:300],
                 }
             )
-            # Best-effort: record the fallback we are about to return so the
-            # next call can still reconcile the opponent's reply.
-            try:
-                if self.state is not None:
-                    self.state.apply_own_uci(fallback_uci)
-            except Exception:
-                pass
-            return fallback_uci
+            self.state = None
+            return fallback
 
         # Record our own move so the next call can infer the opponent reply.
         try:
             state.apply_own_uci(uci)
         except Exception as exc:
+            self.state = None
             self.history_resets += 1
             _emit(
                 {
@@ -419,7 +355,7 @@ class Agent:
             )
         self.moves_played += 1
 
-        elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+        elapsed_ms = (now_ns() - t0) / 1e6
         diag: dict[str, Any] = {
             "event": "move",
             "ply": root_ply,
@@ -497,8 +433,6 @@ def init(
         try:
             _warm(_AGENT)
         except Exception as exc:
-            # Warm is best-effort: an un-warmed kernel compiles lazily inside
-            # the first move, slow but never illegal.
             _emit(
                 {
                     "event": "warm_incomplete",
@@ -521,7 +455,7 @@ def init(
 
 
 def _weights_from_blob(blob: bytes) -> tuple[EvalWeights, dict]:
-    model = read_model_frugal(blob)
+    model = model_io.read_model(blob)
     return weights_from_model_dict(model), model.get("_meta", {})
 
 
@@ -542,11 +476,10 @@ def get_move(fen: str, time_left_ms: int) -> str:
             }
         )
         try:
-            incoming = Board.from_fen(fen)
-            n = generate_legal(incoming, _MOVES)
-            if n:
-                return move_to_uci(_MOVES[0])
-        except Exception:
+            position = chess.Board(fen)
+            if position.is_valid():
+                return next((m.uci() for m in position.legal_moves), "0000")
+        except ValueError:
             pass
         return "0000"
 
@@ -564,10 +497,7 @@ def reset_for_tests() -> None:
     _AGENT = None
 
 
-# Kernel warm: compile every reachable specialization inside the init budget
-
-# (fen, [uci moves]) — covers every move flag, a mirror-crossing king move
-# (king-bucket refresh path) and ordinary incremental replay.
+# Cover every move flag, a king-bucket refresh and ordinary incremental updates.
 _WARM_SCRIPT: tuple[tuple[str, list[str]], ...] = (
     (
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -624,18 +554,16 @@ def _warm(ag: Agent) -> None:
                 m = _match_move(board, uci)
                 ev.push(board, m)
                 board.make(m)
-                ev.evaluate(board)
                 made += 1
+                ev.evaluate(board)
         finally:
             for _ in range(made):
                 board.unmake()
                 ev.pop()
         ev.evaluate(board)
-    # WDL auxiliary path is reachable; compile it too.
     board = Board.from_fen(_WARM_SCRIPT[0][0])
     ev.set_root(board)
     ev.evaluate_wdl(board)
-    # One real bounded search: end-to-end path incl. TT/histories/qsearch.
     state = GameState.from_fen(
         _WARM_SCRIPT[0][0],
         model_version=ag.model_version,

@@ -1,10 +1,4 @@
-"""FEN counters, observed history, keys, terminal handling.
-
-Keep three identities separate, namely
-geometric/legal position identity, value context (halfmove counter,
-remaining absolute horizon, model/utility version) and repetition context
-(known reversible history, unknown-prefix status, hypothetical search path).
-"""
+"""Track observed game history separately from hypothetical search moves."""
 
 from __future__ import annotations
 
@@ -13,10 +7,12 @@ from typing import NamedTuple
 from engine.board import (
     BISHOP,
     BLACK,
+    CASTLE_CLEAR,
     FLAG_EP,
     KING,
     KNIGHT,
     MASK64,
+    MAX_MOVES,
     PAWN,
     QUEEN,
     ROOK,
@@ -25,13 +21,13 @@ from engine.board import (
     decode_move,
     move_to_uci,
 )
-from engine.movegen import generate_legal, has_legal_ep, in_check
+from engine.movegen import generate_legal, in_check
 
 PLY_CAP = 600
 MAX_GAME = 2048
 _DARK = 0xAA55AA55AA55AA55
 _LIGHT = MASK64 ^ _DARK
-_MOVES = [0] * 256
+_MOVES = [0] * MAX_MOVES
 
 
 class ValueContext(NamedTuple):
@@ -122,7 +118,10 @@ class GameState:
         self._push_game(move)
 
     def observe_fen(self, fen: str) -> None:
-        incoming = Board.from_fen(fen)
+        self.observe_board(Board.from_fen(fen))
+
+    def observe_board(self, incoming: Board) -> None:
+        """Keep history only when a single legal reply explains the observation."""
         if _same_observed(self.board, incoming):
             return
         n = generate_legal(self.board, _MOVES)
@@ -146,39 +145,28 @@ class GameState:
         self._search_n = 0
 
     def make_null(self) -> None:
-        """Push a null move onto the search path.
-
-        The post-null position is recorded like a real path move and marked
-        irreversible — a null is a repetition boundary the scan may never
-        look through — so ``pop_search`` unwinds it exactly like a real move
-        and ``_search_n`` can never desynchronize from the board undo stack.
-        """
+        """A null move ends the repetition scan without consuming a game ply."""
         self.board.make_null()
-        i = self._search_n
-        self._search_keys[i] = int(self.board.key)
-        self._search_irr[i] = True
-        self._search_n = i + 1
+        # The synthetic position cannot count as a previous occurrence.
+        self._record_search(-1, True)
 
     def unmake_null(self) -> None:
-        """Pop the search-path null — the same unwind as ``pop_search``."""
         self.pop_search()
 
     def push_search_uci(self, uci: str) -> None:
         move = _match_uci(self.board, uci)
         irr = _irreversible(self.board, move)
         self.board.make(move)
+        self._record_search(int(self.board.key), irr)
+
+    def _record_search(self, key: int, irreversible: bool) -> None:
         i = self._search_n
-        self._search_keys[i] = int(self.board.key)
-        self._search_irr[i] = irr
+        self._search_keys[i] = key
+        self._search_irr[i] = irreversible
         self._search_n = i + 1
 
     def pop_search(self) -> None:
-        """Pop the most recent search-path move (real or null).
-
-        Every push must come from ``push_search_uci``/``make_null`` so the
-        board undo stack and ``_search_n`` stay in lock-step — popping an
-        empty stack is a desync bug and raises instead of silently drifting.
-        """
+        """Undo a real or null move on the search path."""
         if self._search_n <= 0:
             raise RuntimeError("pop_search on an empty search stack")
         self.board.unmake()
@@ -227,16 +215,12 @@ def _same_observed(a: Board, b: Board) -> bool:
 
 
 def _irreversible(board: Board, move: int) -> bool:
-    if has_legal_ep(board):
-        return True
-    _frm, to, promo, flag, piece, captured = decode_move(move)
+    if board._ep_key:
+        return True  # A legal en passant right expires on this move.
+    frm, to, promo, flag, piece, captured = decode_move(move)
     if piece % 6 == PAWN or captured != 15 or flag == FLAG_EP or promo:
         return True
-    from engine.board import CASTLE_CLEAR
-
-    if board.castling != (board.castling & CASTLE_CLEAR[_frm] & CASTLE_CLEAR[to]):
-        return True
-    return False
+    return board.castling != (board.castling & CASTLE_CLEAR[frm] & CASTLE_CLEAR[to])
 
 
 def has_insufficient_material(board: Board, color: int) -> bool:

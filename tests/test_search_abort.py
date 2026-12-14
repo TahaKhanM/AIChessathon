@@ -1,13 +1,4 @@
-"""Abort-commit and root-terminal regressions.
-
-An aborted iteration must not overwrite the last completed principal
-variation. When no iteration completed, the pre-search legal fallback
-remains authoritative. Node-limit and monotonic-clock aborts exercise
-restoration at different points in the tree.
-
-Root adjudication checks ordinary outcomes before threefold repetition,
-fifty-move draws and the absolute 600-ply cap. Mate at the cap must be
-resolved before the cap's draw rule."""
+"""Search interruptions and terminal positions at the root."""
 
 from __future__ import annotations
 
@@ -22,6 +13,7 @@ from engine.movegen import generate_legal
 from engine.search import DRAW, INF, MATE, Searcher
 from engine.state import PLY_CAP, GameState, referee_terminal
 from engine.tt import TranspositionTable
+from tests import reference_outcome
 
 START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 KIWI = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
@@ -114,8 +106,6 @@ def _expected_fallback(gs: GameState, root_hint: int = 0) -> int:
 
 
 def _assert_committed(res, tap: _CommitTap, gs: GameState, root_hint: int = 0) -> None:
-    """The provenance claim: ``res.move`` is the last completed iteration's
-    commit; with zero completed iterations it is the legal fallback."""
     last = tap.last
     if last is None:
         assert res.move == _expected_fallback(gs, root_hint), (
@@ -148,73 +138,34 @@ def test_regression_abort_returns_committed_move_known_case() -> None:
     _assert_committed(res, tap, gs)
 
 
-def test_regression_fifty_move_root_with_mate_available_is_draw() -> None:
-    """The fifty-move draw takes precedence over a possible future mate.
-
-    The referee returns draw(fifty_moves); the broken driver searched and
-    answered a1a8 with score MATE-1 = 29999."""
-    gs = GameState.from_fen(FIFTY_WITH_MATE)
-    assert referee_terminal(gs) == ("draw", "fifty_moves")
-    s = _searcher(1)
-    s._begin(gs, _far(), 0)
-    nodes0 = s.info.nodes
-    assert s._ab(4, -INF, INF, 0, 1, 0) == DRAW
-    assert s.info.nodes - nodes0 == 1  # decided at the root, no move searched
-    res = _searcher(1).search(gs, hard_ns=_far(), max_depth=4)
-    assert res.score == DRAW
-
-
-def test_regression_threefold_root_is_draw() -> None:
-    """A threefold root is terminal: the referee draws it before search."""
-    gs = GameState.from_fen(START)
-    for _ in range(2):
-        for u in ("g1f3", "g8f6", "f3g1", "f6g8"):
-            gs.apply_own_uci(u)
-    assert referee_terminal(gs) == ("draw", "threefold_repetition")
-    s = _searcher(1)
-    s._begin(gs, _far(), 0)
-    nodes0 = s.info.nodes
-    assert s._ab(4, -INF, INF, 0, 1, 0) == DRAW
-    assert s.info.nodes - nodes0 == 1
-    res = _searcher(1).search(gs, hard_ns=_far(), max_depth=4)
-    assert res.score == DRAW
-
-
-def test_regression_ply_cap_root_is_draw() -> None:
-    """abs_ply >= 600 with legal moves is a draw, not a searched position.
-
-    On the broken driver this still scores 0 — every child is over the cap —
-    so the single-node delta is what makes the fix observable."""
-    gs = GameState.from_fen(CAP_ROOT)
-    assert gs.board.absolute_ply() == PLY_CAP
-    assert referee_terminal(gs) == ("draw", "ply_cap")
-    s = _searcher(1)
-    s._begin(gs, _far(), 0)
-    nodes0 = s.info.nodes
-    assert s._ab(3, -INF, INF, 0, 1, 0) == DRAW
-    assert s.info.nodes - nodes0 == 1  # decided at the root, no move searched
-    res = _searcher(1).search(gs, hard_ns=_far(), max_depth=3)
-    assert res.score == DRAW
-
-
-def test_regression_insufficient_material_root_is_draw() -> None:
-    """K-vs-KB has legal moves but is an immediate insufficient-material draw.
-
-    halfmove is 0 so the searched score would be the bishop's material —
-    the draw decision, not a coincidence of all children being draws."""
-    fen = "6k1/8/8/8/8/8/1B6/K7 w - - 0 60"
+@pytest.mark.parametrize(
+    "fen,reason,depth",
+    [
+        (FIFTY_WITH_MATE, "fifty_moves", 4),
+        (START, "threefold_repetition", 4),
+        (CAP_ROOT, "ply_cap", 3),
+        ("6k1/8/8/8/8/8/1B6/K7 w - - 0 60", "insufficient_material", 3),
+    ],
+)
+def test_draw_decided_at_root(fen: str, reason: str, depth: int) -> None:
     gs = GameState.from_fen(fen)
-    assert referee_terminal(gs) == ("draw", "insufficient_material")
-    s = _searcher(1)
+    if reason == "threefold_repetition":
+        for uci in ("g1f3", "g8f6", "f3g1", "f6g8") * 2:
+            gs.apply_own_uci(uci)
+    if reason == "ply_cap":
+        assert gs.board.absolute_ply() == PLY_CAP
+    assert referee_terminal(gs) == ("draw", reason)
+    s = _searcher()
     s._begin(gs, _far(), 0)
-    nodes0 = s.info.nodes
-    assert s._ab(3, -INF, INF, 0, 1, 0) == DRAW
-    assert s.info.nodes - nodes0 == 1
+    assert s._ab(depth, -INF, INF, 0, 1, 0) == DRAW
+    assert s.info.nodes == 1
+    result = _searcher().search(gs, hard_ns=_far(), max_depth=depth)
+    assert result.score == DRAW
+    assert result.depth == 0 and result.iterations == []
+    assert chess.Move.from_uci(result.uci) in chess.Board(gs.board.to_fen()).legal_moves
 
 
 def test_mate_at_ply_cap_is_mate_not_draw() -> None:
-    """Mate delivered exactly at ply 600: outcome() beats the cap.
-    referee_terminal reports the WINNER — black mates the white king."""
     gs = GameState.from_fen(MATED_AT_CAP)
     assert gs.board.absolute_ply() == PLY_CAP
     assert referee_terminal(gs) == ("black", "checkmate")
@@ -234,8 +185,6 @@ def test_fifty_move_claim_on_mated_ply_is_mate() -> None:
 
 
 def test_mate_in_one_at_the_cap_is_found() -> None:
-    """Ply-599 root with b1b7 mate at ply 600: near-terminal, not terminal —
-    the real search runs and scores the cap-edge mate correctly."""
     gs = GameState.from_fen(PRE_CAP_MATE)
     assert gs.board.absolute_ply() == PLY_CAP - 1
     assert referee_terminal(gs) is None
@@ -248,9 +197,7 @@ def test_mate_in_one_at_the_cap_is_found() -> None:
 
 
 def test_twofold_root_is_not_terminal() -> None:
-    """A second occurrence is an in-tree draw heuristic, NOT a root terminal —
-    the referee requires threefold. Guards against repairing the hole by
-    routing the root through ``_draw_score``."""
+    """Only a third occurrence ends the game at the root."""
     gs = GameState.from_fen(START)
     for u in ("g1f3", "g8f6", "f3g1", "f6g8"):
         gs.apply_own_uci(u)
@@ -263,22 +210,7 @@ def test_twofold_root_is_not_terminal() -> None:
     assert -MATE < v < MATE
 
 
-def test_terminal_root_search_reports_draw() -> None:
-    """The shipped ``search()`` path on a terminal-draw root: no iteration
-    runs, score is the draw, and the pre-established legal move stands."""
-    gs = GameState.from_fen(FIFTY_WITH_MATE)
-    res = _searcher(1).search(gs, hard_ns=_far(), max_depth=4)
-    assert res.depth == 0 and res.iterations == []
-    assert res.score == DRAW
-    buf = [0] * MAX_MOVES
-    n = generate_legal(gs.board, buf)
-    assert any(buf[i] == res.move for i in range(n))
-
-
 def test_fifty_move_play_path_returns_legal_without_search() -> None:
-    """The shipped move-CHOICE path on a fifty-move root: referee ordering
-    draws it before any iteration — the returned move is legal and zero
-    nodes are searched (the mate-in-1 is not played)."""
     gs = GameState.from_fen(FIFTY_WITH_MATE)
     s = _searcher(1)
     mv = s.choose_move(gs, 5000)
@@ -289,8 +221,6 @@ def test_fifty_move_play_path_returns_legal_without_search() -> None:
 
 
 def test_pre_fifty_mate_in_one_play_path_still_searches() -> None:
-    """One halfmove earlier the same position is NOT terminal: the play
-    path runs a real search and plays the mate-in-1."""
     gs = GameState.from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 99 50")
     assert referee_terminal(gs) is None
     s = _searcher(1)
@@ -301,7 +231,7 @@ def test_pre_fifty_mate_in_one_play_path_still_searches() -> None:
 @pytest.mark.parametrize("target", [256, pytest.param(ABORTS_TARGET, marks=pytest.mark.slow)])
 def test_abort_keeps_completed_move(target: int) -> None:
     """Interrupt both main and quiescence search with node and time limits."""
-    rng = random.Random(0xB03F1)  # independent of prior gates' seeds
+    rng = random.Random(0xB03F1)
     s = _searcher(4)
     aborts = 0
     with_committed = 0
@@ -377,76 +307,35 @@ _ROOT_REASON = {
 _TERMINAL_STATS = set(_ROOT_REASON.values())
 
 
-def _oracle(cb: chess.Board) -> tuple[str, str] | None:
-    """The referee's adjudication (harness/referee.py verbatim ordering)."""
-    finish = cb.outcome()
-    if finish is not None:
-        d = "draw" if finish.winner is None else ("white" if finish.winner else "black")
-        return d, finish.termination.name.lower()
-    if cb.is_repetition(3):
-        return "draw", "threefold_repetition"
-    if cb.is_fifty_moves():
-        return "draw", "fifty_moves"
-    if cb.ply() >= PLY_CAP:
-        return "draw", "ply_cap"
-    return None
-
-
-def _root_ab_compare(cb: chess.Board, gs: GameState, s: Searcher, reasons: dict, bad: list) -> int:
-    """Drive the patched ``_ab`` root branch on one position.
-
-    A terminal claim at the root returns before any move is generated, so
-    ``info.nodes`` grows by exactly 1 — that single-node delta is the
-    airtight discriminator between "the root adjudicated terminal" and "a
-    real search ran". Only positions the referee could actually see are
-    compared — an invalid FEN here is a test bug and fails loudly.
-    """
-    assert cb.is_valid(), f"test supplied invalid position: {cb.fen()}"
-    want = _oracle(cb)
-    stats0 = {r: s.stats[r] for r in _TERMINAL_STATS}
+def _check_root(
+    cb: chess.Board, gs: GameState, s: Searcher, reasons: dict, check_driver: bool
+) -> None:
+    assert cb.is_valid(), cb.fen()
+    expected = reference_outcome(cb)
+    reason = expected[1] if expected else "nonterminal"
+    reasons[reason] = reasons.get(reason, 0) + 1
+    before = {r: s.stats[r] for r in _TERMINAL_STATS}
     s._begin(gs, _far(), 0)
-    nodes0 = s.info.nodes
-    got = s._ab(1, -INF, INF, 0, 1, 0)
-    n_used = s.info.nodes - nodes0
-    deltas = {r: s.stats[r] - stats0[r] for r in _TERMINAL_STATS}
-    tag = want[1] if want is not None else "nonterminal"
-    reasons[tag] = reasons.get(tag, 0) + 1
-    if want is None:
-        ok = n_used > 1 and -MATE < got < MATE
-    elif want[0] == "draw":
-        ok = (
-            got == DRAW
-            and n_used == 1
-            and sum(deltas.values()) == 1
-            and deltas[_ROOT_REASON[want[1]]] == 1
-        )
+    score = s._ab(1, -INF, INF, 0, 1, 0)
+    if expected is None:
+        assert s.info.nodes > 1 and -MATE < score < MATE, cb.fen()
     else:
-        ok = got == -MATE and n_used == 1 and sum(deltas.values()) == 1 and deltas["mate"] == 1
-    if not ok:
-        bad.append((cb.fen(), want, got, n_used, {k: v for k, v in deltas.items() if v}))
-    return 1
-
-
-def _root_search_compare(cb: chess.Board, gs: GameState, s: Searcher, bad: list) -> None:
-    """The shipped ``search()`` path on the same position."""
-    want = _oracle(cb)
-    res = s.search(gs, hard_ns=_far(), max_depth=1)
-    buf = [0] * MAX_MOVES
-    n = generate_legal(gs.board, buf)
-    if want is None:
-        ok = res.depth >= 1
-    elif want[0] == "draw":
-        # Either nothing legal exists (stalemate -> "0000") or the
-        # pre-established legal fallback stands; score is the draw either way.
-        ok = (
-            res.score == DRAW
-            and res.depth == 0
-            and (res.move == 0 or any(buf[i] == res.move for i in range(n)))
-        )
-    else:
-        ok = res.move == 0 and res.score == -MATE and not res.aborted
-    if not ok:
-        bad.append((cb.fen(), want, res.score, res.depth, res.uci))
+        # Even a child with the same score would use another node.
+        assert s.info.nodes == 1, cb.fen()
+        assert score == (DRAW if expected[0] == "draw" else -MATE), cb.fen()
+        changed = {r: s.stats[r] - before[r] for r in before if s.stats[r] != before[r]}
+        assert changed == {_ROOT_REASON[reason]: 1}, cb.fen()
+    if check_driver:
+        result = s.search(gs, hard_ns=_far(), max_depth=1)
+        assert not result.aborted, cb.fen()
+        if expected is None:
+            assert result.depth >= 1, cb.fen()
+        else:
+            assert result.depth == 0 and result.score == score, cb.fen()
+        if cb.legal_moves:
+            assert chess.Move.from_uci(result.uci) in cb.legal_moves, cb.fen()
+        else:
+            assert result.move == 0, cb.fen()
 
 
 @pytest.mark.parametrize("target", [1000, pytest.param(TERMINAL_POSITIONS, marks=pytest.mark.slow)])
@@ -455,37 +344,13 @@ def test_terminal_scores_match_referee(target: int) -> None:
     rng = random.Random(0x7E3D)
     s = _searcher(1)
     reasons: dict[str, int] = {}
-    bad_ab: list = []
-    bad_search: list = []
     compared = 0
-    search_checked = 0
 
-    # (1) bulk random playouts: every position through _ab at the root,
-    # every 10th also through the shipped search() path.
-    while compared < target * 4 // 5:
-        cb = chess.Board()
-        gs = GameState.from_fen(START)
-        while compared < target * 4 // 5:
-            compared += _root_ab_compare(cb, gs, s, reasons, bad_ab)
-            if compared % 10 == 1:
-                _root_search_compare(cb, gs, s, bad_search)
-                search_checked += 1
-            if cb.is_game_over():
-                break
-            mv = rng.choice(list(cb.legal_moves))
-            gs.apply_own_uci(mv.uci())
-            cb.push(mv)
+    def compare(cb: chess.Board, gs: GameState, *, driver: bool = True) -> None:
+        nonlocal compared
+        _check_root(cb, gs, s, reasons, driver)
+        compared += 1
 
-    # (2) targeted terminals and near-terminals at every contested boundary.
-    # ``_do`` compares the current (cb, gs) through both surfaces inline, so
-    # no snapshotting is needed while the generators mutate them in place.
-    def _do(cb: chess.Board, gs: GameState) -> None:
-        nonlocal compared, search_checked
-        compared += _root_ab_compare(cb, gs, s, reasons, bad_ab)
-        _root_search_compare(cb, gs, s, bad_search)
-        search_checked += 1
-
-    # fifty-move / cap / insufficient / mate boundaries
     edge_fens = [
         FIFTY_WITH_MATE,  # fifty root with a mate-in-1 available -> draw
         MATED_AT_FIFTY,  # mated AND halfmove>=100 -> mate
@@ -510,38 +375,37 @@ def test_terminal_scores_match_referee(target: int) -> None:
         "8/8/8/8/8/2k5/1q6/K7 w - - 0 1",
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b - - 0 300",  # ply 599
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b - - 0 301",  # ply 601
-        "k7/8/8/8/8/8/8/K6R w - - 100 300",  # fifty AND ply cap
-        "k7/8/8/8/8/8/8/K6R w - - 99 300",  # near-fifty at ply 599
+        "k7/8/8/8/8/8/8/K6R w - - 100 301",  # fifty and ply cap
+        "k7/8/8/8/8/8/8/K6R b - - 99 300",  # near-fifty at ply 599
     ]
     for fen in edge_fens:
         cb = chess.Board(fen)
         gs = GameState.from_fen(fen)
-        _do(cb, gs)
+        compare(cb, gs)
         for mv in list(cb.legal_moves):
             cb2 = chess.Board(fen)
             cb2.push(mv)
             gs2 = GameState.from_fen(fen)
             gs2.apply_own_uci(mv.uci())
-            _do(cb2, gs2)
+            compare(cb2, gs2)
 
-    # repetition families: twofold (non-terminal!), threefold, fivefold
+    # Repetition counts at the root.
     for cycles in (1, 2, 4):
         cb = chess.Board()
         gs = GameState.from_fen(START)
         seq = ("g1f3", "g8f6", "f3g1", "f6g8")
         for _rep in range(cycles):
             for u in seq:
-                _do(cb, gs)
+                compare(cb, gs)
                 gs.apply_own_uci(u)
                 cb.push_uci(u)
 
-    # threefold claimed while halfmove >= 100: referee orders threefold
-    # BEFORE fifty — a long reversible shuffle game supplies it.
+    # Long reversible games can reach both a repetition and the fifty-move limit.
     for _ in range(40):
         cb = chess.Board("8/8/8/8/3k4/8/3K4/3r3R w - - 0 1")
         gs = GameState.from_fen(cb.fen())
         while not cb.is_game_over() and cb.halfmove_clock < 160:
-            _do(cb, gs)
+            compare(cb, gs)
             if cb.is_repetition(3) and cb.halfmove_clock >= 100:
                 break
             mv = rng.choice(list(cb.legal_moves))
@@ -554,42 +418,30 @@ def test_terminal_scores_match_referee(target: int) -> None:
     seq = ("g1f3", "g8f6", "f3g1", "f6g8")
     for _rep in range(38):
         for u in seq:
-            _do(cb, gs)
+            compare(cb, gs)
             gs.apply_own_uci(u)
             cb.push_uci(u)
 
-    # (3) pad to >= 50,000 with playouts from varied opening depths
-    while compared < target:
+    # Keep the full random sample in addition to the boundary checks.
+    random_target = max(target, compared + target * 4 // 5)
+    while compared < random_target:
         cb = chess.Board()
         gs = GameState.from_fen(START)
-        for _ in range(rng.randint(2, 30)):
+        opening = 0 if compared < target * 4 // 5 else rng.randint(2, 30)
+        for _ in range(opening):
             if cb.is_game_over():
                 break
             mv = rng.choice(list(cb.legal_moves))
             gs.apply_own_uci(mv.uci())
             cb.push(mv)
-        while compared < target:
-            compared += _root_ab_compare(cb, gs, s, reasons, bad_ab)
-            if compared % 10 == 1:
-                _root_search_compare(cb, gs, s, bad_search)
-                search_checked += 1
+        while compared < random_target:
+            compare(cb, gs, driver=compared % 10 == 0)
             if cb.is_game_over():
                 break
             mv = rng.choice(list(cb.legal_moves))
             gs.apply_own_uci(mv.uci())
             cb.push(mv)
 
-    print(
-        f"\nroot-terminal gate: {compared} positions through _ab, "
-        f"{search_checked} through search(), "
-        f"_ab_disagreements={len(bad_ab)} search_disagreements={len(bad_search)}"
-    )
-    print(f"reasons={dict(sorted(reasons.items()))}")
-    for row in bad_ab[:8]:
-        print(" _ab disagree", row)
-    for row in bad_search[:8]:
-        print(" search disagree", row)
-    assert not bad_ab and not bad_search
     assert compared >= target
     for k in (
         "checkmate",
