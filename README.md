@@ -1,6 +1,6 @@
 # AI Chessathon
 
-In September 2026 my Warwick team, **Miskeen**, [finished second in Final Qualification](assets/leaderboard.png). We scored **10/13** with eight wins, four draws and one loss.
+In September 2026, I won [second place in Final Qualification](assets/leaderboard.png) as a solo entrant for Warwick. My chess engine, **Miskeen**, scored **10/13** with eight wins, four draws and one loss.
 
 I built the engine to run on one AMD EPYC core with 2 GB of RAM, no GPU and no network. The entire submission had to fit in 50 MB. With two minutes per side and half a second added per move, I had to weigh the cost of evaluating a position against the extra moves I could search in that time.
 
